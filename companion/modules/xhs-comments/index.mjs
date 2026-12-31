@@ -503,9 +503,18 @@ export async function registerXhsCommentsModule(router, ctx) {
 
   router.post('/adopt-user-session', async ({ json }) => {
     try {
-      const srcUserData = process.env.LOCALAPPDATA + '\\Microsoft\\Edge\\User Data';
-      const dstUserData = 'C:\\SillyTavern\\data\\xhs-user-profile';
-      // Snapshot C: via VSS so locked Cookies SQLite can be read without closing user's browser
+      // 1) Close previous test browser on CDP_PORT FIRST so it doesn't lock destination files
+      if (await isCdpAlive()) {
+        try {
+          const v = await cdpHttp('/json/version');
+          const b = new CdpSession(v.webSocketDebuggerUrl);
+          await b.ready; await b.send('Browser.close').catch(() => {}); b.close();
+        } catch {}
+        for (let i = 0; i < 20; i++) { await sleep(500); if (!(await isCdpAlive())) break; }
+        await sleep(1500);
+      }
+
+      const dstUserData = 'C:\\SillyTavern\\data\\xhs-user-profile-' + Date.now();
       const vssLines = [
         '$ErrorActionPreference = "Stop"',
         '$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = "C:\\"; Context = "ClientAccessible" }',
@@ -515,7 +524,7 @@ export async function registerXhsCommentsModule(router, ctx) {
         'if (Test-Path $link) { cmd /c rmdir $link }',
         'cmd /c mklink /d $link "$dev" | Out-Null',
         '$srcBase = Join-Path $link "Users\\Administrator\\AppData\\Local\\Microsoft\\Edge\\User Data"',
-        '$dst = "C:\\SillyTavern\\data\\xhs-user-profile"',
+        '$dst = "' + dstUserData.replace(/\\/g, '\\\\') + '"',
         'New-Item -ItemType Directory -Force -Path (Join-Path $dst "Default\\Network") | Out-Null',
         'Copy-Item (Join-Path $srcBase "Local State") (Join-Path $dst "Local State") -Force',
         'Copy-Item (Join-Path $srcBase "Default\\Network\\Cookies") (Join-Path $dst "Default\\Network\\Cookies") -Force',
@@ -524,41 +533,12 @@ export async function registerXhsCommentsModule(router, ctx) {
         'Write-Output "VSS_COPY_OK"',
       ];
       const vssPs = vssLines.join('\r\n');
-      const vssFile = path.join(workDir, 'vss-copy.ps1');
+      const vssFile = path.join(workDir, 'vss-copy-' + Date.now() + '.ps1');
       fs.writeFileSync(vssFile, vssPs, 'utf8');
       fs.mkdirSync(path.join(dstUserData, 'Default', 'Network'), { recursive: true });
-      const vssOut = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', vssFile], { timeout: 45000, windowsHide: true }).toString().trim();
-      const copyList = [
-        ['Local State', 'Local State'],
-        ['Default\\Network\\Cookies', 'Default\\Network\\Cookies'],
-        ['Default\\Network\\Cookies-wal', 'Default\\Network\\Cookies-wal'],
-        ['Default\\Network\\Cookies-shm', 'Default\\Network\\Cookies-shm'],
-        ['Default\\Network\\Cookies-journal', 'Default\\Network\\Cookies-journal'],
-      ];
-      const copied = [];
-      for (const [s, d] of copyList) {
-        const sp = path.join(srcUserData, s), dp = path.join(dstUserData, d);
-        if (!fs.existsSync(sp)) continue;
-        try { fs.copyFileSync(sp, dp); copied.push(s); }
-        catch (e) {
-          // Fallback via FileStream with ReadWrite sharing for locked SQLite files
-          try {
-            const ps = `$s=[System.IO.File]::Open('${sp.replace(/'/g, "''")}','Open','Read','ReadWrite'); $d=[System.IO.File]::Create('${dp.replace(/'/g, "''")}'); $s.CopyTo($d); $d.Close(); $s.Close();`;
-            execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 15000, windowsHide: true });
-            copied.push(s + '(shared)');
-          } catch (e2) { copied.push(s + ' FAILED:' + e2.message); }
-        }
-      }
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', vssFile], { timeout: 45000, windowsHide: true });
+      const copied = ['VSS:Local State', 'VSS:Cookies'];
 
-      // Kill previous test browser on CDP_PORT if any
-      if (await isCdpAlive()) {
-        try {
-          const v = await cdpHttp('/json/version');
-          const b = new CdpSession(v.webSocketDebuggerUrl);
-          await b.ready; await b.send('Browser.close').catch(() => {}); b.close();
-        } catch {}
-        await sleep(1500);
-      }
 
       const exe = findBrowserExe();
       const args = [
