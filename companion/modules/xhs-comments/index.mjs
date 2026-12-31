@@ -606,6 +606,108 @@ export async function registerXhsCommentsModule(router, ctx) {
     } catch (e) { json({ ok: false, error: String(e.message || e) }, 500); }
   });
 
+  router.post('/test-profile-load', async ({ json }) => {
+    const tag = String(Date.now());
+    const dstUserData = 'C:\\SillyTavern\\data\\xhs-pfull-' + tag;
+    try {
+      // Close previous test browser on CDP_PORT first
+      if (await isCdpAlive()) {
+        try {
+          const v = await cdpHttp('/json/version');
+          const b = new CdpSession(v.webSocketDebuggerUrl);
+          await b.ready; await b.send('Browser.close').catch(() => {}); b.close();
+        } catch {}
+        for (let i = 0; i < 20; i++) { await sleep(500); if (!(await isCdpAlive())) break; }
+        await sleep(1200);
+      }
+
+      const linkPath = 'C:\\SillyTavern\\data\\vss_pfull_' + tag;
+      const vssLines = [
+        '$ErrorActionPreference = "Stop"',
+        '$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = "C:\\"; Context = "ClientAccessible" }',
+        '$sh = Get-CimInstance Win32_ShadowCopy | Where-Object { $_.ID -eq $r.ShadowID }',
+        '$dev = $sh.DeviceObject + "\\"',
+        '$link = "' + linkPath.replace(/\\/g, '\\\\') + '"',
+        'cmd /c mklink /d $link "$dev" | Out-Null',
+        '$srcBase = Join-Path $link "Users\\Administrator\\AppData\\Local\\Microsoft\\Edge\\User Data"',
+        '$dst = "' + dstUserData.replace(/\\/g, '\\\\') + '"',
+        'New-Item -ItemType Directory -Force -Path (Join-Path $dst "Default") | Out-Null',
+        'Copy-Item (Join-Path $srcBase "Local State") (Join-Path $dst "Local State") -Force',
+        'foreach ($f in @("Preferences", "Secure Preferences", "Cookies", "Cookies-journal")) { $p = Join-Path $srcBase ("Default\\Network\\" + $f); if (-not (Test-Path $p)) { $p = Join-Path $srcBase ("Default\\" + $f) }; if (Test-Path $p) { $out = Join-Path $dst "Default\\Network\\"; if ($f -like "Pref*" -or $f -like "Sec*") { $out = Join-Path $dst "Default\\" }; New-Item -ItemType Directory -Force -Path $out | Out-Null; Copy-Item $p (Join-Path $out $f) -Force } }',
+        'cmd /c rmdir $link',
+        '$sh | Remove-CimInstance',
+        'Write-Output "OK"',
+      ];
+      const vssFile = path.join(workDir, 'vss-pfull-' + tag + '.ps1');
+      fs.writeFileSync(vssFile, vssLines.join('\r\n'), 'utf8');
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', vssFile], { timeout: 45000, windowsHide: true });
+
+      // Inspect raw DB metadata (prefixes only, no values)
+      const ckDb = path.join(dstUserData, 'Default', 'Network', 'Cookies');
+      const metaJs = [
+        'import { DatabaseSync } from "node:sqlite";',
+        'const db = new DatabaseSync(process.argv[2]);',
+        'const rows = db.prepare("SELECT host_key, name, length(value) as vl, length(encrypted_value) as el, CAST(substr(encrypted_value,1,3) AS TEXT) as hexp, hex(substr(encrypted_value,1,3)) as hx FROM cookies WHERE host_key LIKE ?").all("%xiaohongshu%");',
+        'db.close();',
+        'console.log(JSON.stringify(rows));',
+      ].join('\n');
+      const metaFile = path.join(workDir, 'meta-' + tag + '.mjs');
+      fs.writeFileSync(metaFile, metaJs, 'utf8');
+      const metaOut = execFileSync(process.execPath, ['--experimental-sqlite', '--no-warnings', metaFile, ckDb], { timeout: 20000, windowsHide: true }).toString().trim();
+
+      // Launch headed Edge with this copied profile on about:blank (DO NOT visit XHS yet)
+      const exe = findBrowserExe();
+      const args = [
+        `--remote-debugging-port=${CDP_PORT}`,
+        '--remote-debugging-address=127.0.0.1',
+        '--remote-allow-origins=*',
+        `--user-data-dir=${dstUserData}`,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-blink-features=AutomationControlled',
+        '--disable-gpu',
+        '--window-size=1280,960',
+        '--lang=zh-CN',
+        'about:blank',
+      ];
+      const child = spawn(exe, args, { stdio: 'ignore', windowsHide: false, detached: true });
+      child.unref();
+      lastChild = child;
+      for (let i = 0; i < 40; i++) { await sleep(500); if (await isCdpAlive()) break; }
+      await sleep(3000);
+
+      const cdp = await connectPage();
+      try {
+        await cdp.send('Network.enable');
+        const before = await cdp.send('Network.getCookies', { urls: ['https://www.xiaohongshu.com'] });
+        const summarize = list => (list.cookies || []).map(c => ({ name: c.name, len: String(c.value || '').length, domain: c.domain }));
+        const beforeSummary = summarize(before);
+        const beforeWs = (before.cookies || []).find(c => c.name === 'web_session');
+
+        // Now visit XHS and check state + cookies after
+        await cdp.send('Page.navigate', { url: 'https://www.xiaohongshu.com/explore' });
+        await sleep(7000);
+        const after = await cdp.send('Network.getCookies', { urls: ['https://www.xiaohongshu.com'] });
+        const afterSummary = summarize(after);
+        const afterWs = (after.cookies || []).find(c => c.name === 'web_session');
+        const st = await cdp.evaluate(`(() => {
+          const redBtns = Array.from(document.querySelectorAll('.side-bar *')).filter(e => e.children.length === 0 && e.innerText && e.innerText.trim() === '登录').length;
+          let lv = null, nick = ''; try { const u = window.__INITIAL_STATE__.user; const l = u.loggedIn; lv = (l && typeof l === 'object') ? (l.value ?? l._value) : l; const ui = u.userInfo || {}; const o = ui.userInfo || ui; nick = o.nickname || o.nickName || ''; } catch(e) {}
+          return { url: location.href, title: document.title, redBtns, lv, nick, text: (document.body?.innerText||'').slice(0, 160) };
+        })()`);
+        json({
+          ok: true,
+          rawDbMeta: JSON.parse(metaOut),
+          beforeVisit: { count: beforeSummary.length, hasWebSession: Boolean(beforeWs), webSessionLen: beforeWs ? String(beforeWs.value).length : 0, cookies: beforeSummary },
+          afterVisit: { count: afterSummary.length, webSessionLen: afterWs ? String(afterWs.value).length : 0 },
+          state: st,
+        });
+      } finally { cdp.close(); }
+    } catch (e) {
+      json({ ok: false, error: String(e.message || e) }, 500);
+    }
+  });
+
   router.post('/import-user-cookies', async ({ json }) => {
     const tag = String(Date.now());
     const tmpDir = path.join(workDir, 'ck-' + tag);
