@@ -855,6 +855,55 @@ export async function registerXhsCommentsModule(router, ctx) {
     }
   });
 
+  router.post('/backup-session', async ({ json }) => {
+    try {
+      if (!(await isCdpAlive())) return json({ ok: false, error: 'CDP 浏览器未运行' }, 400);
+      const cdp = await connectPage();
+      try {
+        await cdp.send('Network.enable');
+        const res = await cdp.send('Network.getAllCookies');
+        const ck = (res.cookies || []).filter(c => /xiaohongshu|xhscdn/i.test(c.domain || ''));
+        const file = 'C:\\SillyTavern\\data\\xhs-cookies-backup.json';
+        fs.writeFileSync(file, JSON.stringify({ savedAt: new Date().toISOString(), cookies: ck }), 'utf8');
+        const st = await cdp.evaluate(`(() => {
+          const redBtns = Array.from(document.querySelectorAll('.side-bar *')).filter(e => e.children.length === 0 && e.innerText && e.innerText.trim() === '登录').length;
+          let lv = null, nick = ''; try { const u = window.__INITIAL_STATE__.user; const l = u.loggedIn; lv = (l && typeof l === 'object') ? (l.value ?? l._value) : l; const ui = u.userInfo || {}; const o = ui.userInfo || ui; nick = o.nickname || o.nickName || ''; } catch(e) {}
+          return { redBtns, lv, nick };
+        })()`);
+        json({ ok: true, saved: ck.length, names: ck.map(c => c.name), hasWebSession: ck.some(c => c.name === 'web_session'), hasIdToken: ck.some(c => c.name === 'id_token'), state: st });
+      } finally { cdp.close(); }
+    } catch (e) { json({ ok: false, error: String(e.message || e) }, 500); }
+  });
+
+  router.post('/restore-session', async ({ json }) => {
+    try {
+      const file = 'C:\\SillyTavern\\data\\xhs-cookies-backup.json';
+      if (!fs.existsSync(file)) return json({ ok: false, error: '还没有备份文件' }, 404);
+      if (!(await isCdpAlive())) return json({ ok: false, error: 'CDP 浏览器未运行' }, 400);
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const cdp = await connectPage();
+      try {
+        await cdp.send('Network.enable');
+        let okN = 0;
+        for (const c of data.cookies || []) {
+          const p = { name: c.name, value: c.value, domain: c.domain, path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly };
+          if (c.expires && c.expires > 0) p.expires = c.expires;
+          if (c.sameSite) p.sameSite = c.sameSite;
+          const r = await cdp.send('Network.setCookie', p).catch(() => null);
+          if (r && r.success !== false) okN++;
+        }
+        await cdp.send('Page.navigate', { url: 'https://www.xiaohongshu.com/explore' });
+        await sleep(7000);
+        const st = await cdp.evaluate(`(() => {
+          const redBtns = Array.from(document.querySelectorAll('.side-bar *')).filter(e => e.children.length === 0 && e.innerText && e.innerText.trim() === '登录').length;
+          let lv = null, nick = ''; try { const u = window.__INITIAL_STATE__.user; const l = u.loggedIn; lv = (l && typeof l === 'object') ? (l.value ?? l._value) : l; const ui = u.userInfo || {}; const o = ui.userInfo || ui; nick = o.nickname || o.nickName || ''; } catch(e) {}
+          return { redBtns, lv, nick, text: (document.body?.innerText||'').slice(0, 120) };
+        })()`);
+        json({ ok: true, restored: okN, state: st });
+      } finally { cdp.close(); }
+    } catch (e) { json({ ok: false, error: String(e.message || e) }, 500); }
+  });
+
   router.post('/reopen-user-edge', async ({ json }) => {
     try {
       // 1) Snapshot current main msedge processes before closing
