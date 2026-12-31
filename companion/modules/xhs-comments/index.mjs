@@ -422,7 +422,7 @@ export async function registerXhsCommentsModule(router, ctx) {
 
           const fmtSub = (s, replyToName) => {
             const u = getUser(s);
-            return { id: s.id || '', name: u.nickname || u.nickName || '', avatar: cleanImg(u.image || u.avatar), content: s.content || '', likes: Number(s.like_count ?? s.likeCount ?? 0) || 0, ip: s.ip_location || s.ipLocation || '', at: Number(s.create_time ?? s.createTime ?? 0) || 0, pictures: Array.isArray(s.pictures) ? s.pictures : [], replyTo: replyToName || '' };
+            return { id: s.id || '', name: u.nickname || u.nickName || '', avatar: cleanImg(u.image || u.avatar), content: s.content || '', likes: Number(s.like_count ?? s.likeCount ?? 0) || 0, ip: s.ip_location || s.ipLocation || '', at: Number(s.create_time ?? s.createTime ?? 0) || 0, pictures: Array.isArray(s.pictures) ? s.pictures.map(pickPic).filter(Boolean) : [], replyTo: replyToName || '' };
           };
           const pickPic = p => {
             if (!p) return null;
