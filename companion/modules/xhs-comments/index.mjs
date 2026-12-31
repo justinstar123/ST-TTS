@@ -1117,7 +1117,7 @@ export async function registerXhsCommentsModule(router, ctx) {
     return run;
   }
 
-  const STORE_HARVEST_JS = `JSON.stringify((() => {
+  const STORE_HARVEST_JS = `(() => {
     const out = [];
     for (const s of document.querySelectorAll('section.note-item')) {
       const a = s.querySelector('a[href*="xsec_token"]');
@@ -1144,10 +1144,10 @@ export async function registerXhsCommentsModule(router, ctx) {
       });
     }
     const bodyText = (document.body && document.body.innerText || '').slice(0, 300);
-    return JSON.stringify({ items: out, captcha: !!document.querySelector('#captcha') || bodyText.indexOf('安全验证') >= 0, bodyHead: bodyText.slice(0, 80) });
-  })())`;
+    return { items: out, captcha: !!document.querySelector('#captcha') || bodyText.indexOf('安全验证') >= 0, bodyHead: bodyText.slice(0, 80) };
+  })()`;
 
-  const STORE_SCROLL_JS = `JSON.stringify((() => {
+  const STORE_SCROLL_JS = `(() => {
     let scrolled = 0;
     const els = [document.scrollingElement, document.documentElement, document.body, ...document.querySelectorAll('div,main,section')];
     for (const el of els) {
@@ -1158,14 +1158,17 @@ export async function registerXhsCommentsModule(router, ctx) {
     try { window.scrollTo(0, document.documentElement.scrollHeight + 2000); } catch (e) {}
     const cont = document.querySelector('.feeds-container');
     if (cont) { cont.scrollTop = cont.scrollHeight + 1000; try { cont.dispatchEvent(new Event('scroll', {bubbles: true})); } catch (e) {} }
-    return JSON.stringify({ scrolled, cards: document.querySelectorAll('section.note-item').length });
-  })())`;
+    return { scrolled, cards: document.querySelectorAll('section.note-item').length };
+  })()`;
 
-  const STORE_NOTE_JS = `JSON.stringify((() => {
+  const storeNoteExpr = noteId => `(() => {
+    const want = ${JSON.stringify(String(noteId || ''))};
     const map = (window.__INITIAL_STATE__ && window.__INITIAL_STATE__.note && window.__INITIAL_STATE__.note.noteDetailMap) || {};
     const pathM = location.pathname.match(/([0-9a-f]{24})/i);
-    const entry = (pathM && map[pathM[1]]) || Object.values(map)[0] || {};
+    const key = want || (pathM && pathM[1]) || Object.keys(map)[0] || '';
+    const entry = map[key] || {};
     const n = entry.note || {};
+    const realId = String(n.noteId || n.note_id || key || '');
     const pickPic = im => {
       if (!im) return '';
       const info = Array.isArray(im.infoList) ? im.infoList : (Array.isArray(im.info_list) ? im.info_list : []);
@@ -1173,15 +1176,16 @@ export async function registerXhsCommentsModule(router, ctx) {
       return String(im.urlDefault || im.url_default || im.urlPre || im.url_pre || dft.url || '').replace('http://', 'https://');
     };
     const images = Array.isArray(n.imageList) ? n.imageList.map(pickPic).filter(Boolean) : [];
-    return JSON.stringify({
+    return {
+      match: !want || realId === want || (pathM && pathM[1] === want && key === want),
       url: location.href,
       title: n.title || document.title || '',
       desc: String(n.desc || '').slice(0, 400),
       author: n.user && n.user.nickname || '',
       images,
-      found: Boolean(n.imageList && n.imageList.length)
-    });
-  })())`;
+      found: Boolean(want ? (realId === want && images.length) : images.length)
+    };
+  })()`;
 
   async function openStoreCdp() {
     await startBrowserIfNeeded();
@@ -1270,8 +1274,8 @@ export async function registerXhsCommentsModule(router, ctx) {
           let lastHarvest = { items: [] };
           const collect = async () => {
             const raw = await cdp.evaluate(STORE_HARVEST_JS).catch(() => '');
-            const parsed = typeof raw === 'string' ? JSON.parse(raw) : (raw || { items: [] });
-            if (parsed.items?.length) lastHarvest = parsed;
+            const parsed = typeof raw === 'string' ? JSON.parse(raw) : (raw || { items: [] }); const obj = typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
+            if (obj && Array.isArray(obj.items)) lastHarvest = obj;
             return parsed;
           };
           await collect();
@@ -1307,24 +1311,28 @@ export async function registerXhsCommentsModule(router, ctx) {
     if (!parsedUrl || !/(^|[.])xiaohongshu[.]com$/i.test(parsedUrl.hostname)) {
       return json({ ok: false, error: '笔记链接无效，请换一件试试' }, 400);
     }
+    const noteId = id || (parsedUrl.pathname.match(/[0-9a-f]{24}/i)?.[0] || '');
+    const noteExpr = storeNoteExpr(noteId);
     try {
       const out = await runStoreJob(async () => {
+        known = poolCache.items.find(x => x.id === id) || known;
         const cdp = await openStoreCdp();
         try {
           const curUrl = await cdp.evaluate('location.href').catch(() => '');
-          if (!curUrl.includes(parsedUrl.pathname)) {
+          if (!curUrl.includes(parsedUrl.pathname) && (!noteId || !curUrl.includes(noteId))) {
             await cdp.send('Page.navigate', { url: targetUrl });
-            let found = false;
-            for (let i = 0; i < 13; i++) {
-              await sleep(700);
-              const st = await cdp.evaluate(STORE_NOTE_JS).catch(() => '');
-              const p = st ? JSON.parse(st) : null;
-              if (p && p.found) { found = true; break; }
-            }
-            await sleep(found ? 1000 : 2000);
           }
-          const st = await cdp.evaluate(STORE_NOTE_JS);
-          const p = st ? JSON.parse(st) : {};
+          let lastP = {}, found = false;
+          for (let i = 0; i < 12; i++) {
+            await sleep(700);
+            const st = await cdp.evaluate(noteExpr).catch(() => null);
+            const p = typeof st === 'string' ? JSON.parse(st) : (st || {});
+            if (p && p.images && p.images.length && (p.found || p.match !== false)) { lastP = p; found = Boolean(p.found); if (p.found || i >= 4) break; }
+          }
+          await sleep(found ? 600 : 800);
+          const st = await cdp.evaluate(noteExpr).catch(() => null);
+          const lastObj = typeof st === 'string' ? JSON.parse(st) : (st || {});
+          const p = (lastObj.images && lastObj.images.length) ? lastObj : lastP;
           const imgs = Array.isArray(p.images) && p.images.length ? p.images : (known?.cover ? [known.cover] : []);
           if (known) {
             known.images = imgs;
