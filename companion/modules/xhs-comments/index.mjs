@@ -501,6 +501,27 @@ export async function registerXhsCommentsModule(router, ctx) {
     } finally { cdp.close(); }
   });
 
+  router.post('/sys', async ({ json }) => {
+    try {
+      const ps = [
+        "$ErrorActionPreference='SilentlyContinue'",
+        "Get-CimInstance Win32_Process -Filter \"name='msedge.exe' or name='chrome.exe'\" | Where-Object { $_.CommandLine -notlike '*--type=*' } | ForEach-Object { [pscustomobject]@{ pid=$_.ProcessId; session=$_.SessionId; exe=$_.ExecutablePath; cmd=$_.CommandLine } } | ConvertTo-Json -Depth 3",
+        "Write-Output '===NODE==='",
+        "Get-CimInstance Win32_Process -Filter \"name='node.exe'\" | ForEach-Object { [pscustomobject]@{ pid=$_.ProcessId; session=$_.SessionId; cmd=$_.CommandLine } } | ConvertTo-Json -Depth 3",
+        "Write-Output '===PROFILE==='",
+        "$paths = @(\"$env:LOCALAPPDATA\\Google\\Chrome\\User Data\", \"$env:LOCALAPPDATA\\Microsoft\\Edge\\User Data\")",
+        "$paths | ForEach-Object { if (Test-Path $_) { $ck = Join-Path $_ 'Default\\Network\\Cookies'; [pscustomobject]@{ dir=$_; cookieExists=(Test-Path $ck); cookieMtime=(Get-Item $ck -ErrorAction SilentlyContinue).LastWriteTime.ToString('s') } } } | ConvertTo-Json",
+        "Write-Output '===ME==='",
+        "whoami",
+        "Get-Process -Id $PID | Select-Object SessionId | ConvertTo-Json",
+      ].join('; ');
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 15000, windowsHide: true }).toString();
+      json({ ok: true, out });
+    } catch (e) {
+      json({ ok: false, error: String(e.message || e) });
+    }
+  });
+
   router.post('/stop', async ({ json }) => {
     try {
       if (await isCdpAlive()) {
