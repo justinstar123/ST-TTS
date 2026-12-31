@@ -713,7 +713,7 @@ export async function registerXhsCommentsModule(router, ctx) {
       ];
       const jsFile = path.join(tmpDir, 'dec.mjs');
       fs.writeFileSync(jsFile, jsLines.join('\n'), 'utf8');
-      const nodeOut = execFileSync(process.execPath, [jsFile, tmpDir], { timeout: 20000, windowsHide: true }).toString().trim();
+      const nodeOut = execFileSync(process.execPath, ['--experimental-sqlite', '--no-warnings', jsFile, tmpDir], { timeout: 20000, windowsHide: true }).toString().trim();
       const summary = JSON.parse(nodeOut.split(/\r?\n/).pop());
       const allCookies = JSON.parse(fs.readFileSync(path.join(tmpDir, 'out.json'), 'utf8'));
 
