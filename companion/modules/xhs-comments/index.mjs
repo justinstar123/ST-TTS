@@ -308,116 +308,183 @@ export async function registerXhsCommentsModule(router, ctx) {
     const body = await readJson(262144).catch(() => ({}));
     const urls = Array.isArray(body.urls) ? body.urls.map(u => String(u || '').trim()).filter(Boolean).slice(0, 5) : [];
     if (!urls.length) return json({ ok: false, error: '请提供 urls 数组（最多 5 条）' }, 400);
+    const maxRounds = Math.min(40, Math.max(2, Number(body.rounds) || 14));
     await startBrowserIfNeeded();
     await closeExtraPages();
     const results = [];
 
-    for (const url of urls) {
+    for (const inputUrl of urls) {
       const t0 = Date.now();
       const cdp = await connectPage();
-      const netSeen = new Map();
-      const commentApi = [];
-      cdp.on('Network.responseReceived', p => {
-        const u = p.response?.url || '';
-        if (/comment|feed/i.test(u) && u.includes('/api/sns/')) {
-          netSeen.set(p.requestId, { url: u, status: p.response.status });
-        }
-      });
-      cdp.on('Network.loadingFinished', async p => {
-        const info = netSeen.get(p.requestId);
-        if (!info || info.done) return;
-        info.done = true;
-        try {
-          const r = await cdp.send('Network.getResponseBody', { requestId: p.requestId }, 8000);
-          const raw = r.base64Encoded ? Buffer.from(r.body, 'base64').toString('utf8') : r.body;
-          const parsed = JSON.parse(raw);
-          if (/comment/i.test(info.url)) commentApi.push({ url: info.url.split('?')[0], status: info.status, code: parsed?.code, msg: parsed?.msg || '', hasData: Boolean(parsed?.data), count: Array.isArray(parsed?.data?.comments) ? parsed.data.comments.length : null, parsed });
-        } catch (e) { info.err = String(e.message || e); }
-      });
-
       try {
         const loaded = new Promise(resolve => {
           const t = setTimeout(resolve, 15000);
           cdp.on('Page.loadEventFired', () => { clearTimeout(t); resolve(); });
         });
-        await cdp.send('Page.navigate', { url });
+        await cdp.send('Page.navigate', { url: inputUrl });
         await loaded;
-        await sleep(2200);
-        // Trigger lazy comment loading inside note scroller / window
-        await cdp.evaluate(`(() => { const el = document.querySelector('.note-scroller') || document.scrollingElement; if (el) { el.scrollTop = el.scrollHeight; } window.scrollTo(0, 1200); return true; })()`).catch(() => {});
-        await sleep(2200);
-        await cdp.evaluate(`(() => { const el = document.querySelector('.note-scroller') || document.scrollingElement; if (el) { el.scrollTop = el.scrollHeight; } return true; })()`).catch(() => {});
-        await sleep(2500);
+        await sleep(3800);
 
-        const state = await cdp.evaluate(`(() => {
-          const m = location.pathname.match(/([0-9a-f]{24})/i);
-          const nid = m ? m[1] : '';
+        const scraped = await cdp.evaluate(`(async () => {
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const cap = [];
+          const of = window.fetch;
+          window.fetch = async function(...args) {
+            const res = await of.apply(this, args);
+            try {
+              const u = (typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url)) || '';
+              if (u.indexOf('/comment/') >= 0) {
+                res.clone().json().then(j => cap.push({ url: u.split('?')[0], code: j.code, msg: j.msg || '', data: j.data })).catch(() => {});
+              }
+            } catch (e) {}
+            return res;
+          };
+          const oo = XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open = function(m, u, ...rest) {
+            if (u && String(u).indexOf('/comment/') >= 0) {
+              this.addEventListener('load', () => {
+                try { const j = JSON.parse(this.responseText); cap.push({ url: String(u).split('?')[0], code: j.code, msg: j.msg || '', data: j.data }); } catch (e) {}
+              });
+            }
+            return oo.call(this, m, u, ...rest);
+          };
+
           const map = window.__INITIAL_STATE__?.note?.noteDetailMap || {};
-          const entry = (nid && map[nid]) || Object.values(map)[0] || null;
-          const n = entry?.note || {};
-          const ii = n.interactInfo || n.interact_info || {};
+          const pathM = location.pathname.match(/([0-9a-f]{24})/i);
+          const entry = (pathM && map[pathM[1]]) || Object.values(map)[0] || {};
+          const n = entry.note || {};
+          const ii = n.interactInfo || {};
+          const initialList = entry.comments?.list || [];
+          const targetCount = Number(String(ii.commentCount || '').replace(/[^0-9]/g, '')) || 0;
+
+          const sc = document.querySelector('.note-scroller') || document.querySelector('.interaction-container') || document.scrollingElement;
+          let stagnant = 0, lastTotal = initialList.length;
+          for (let r = 0; r < ${maxRounds}; r++) {
+            if (sc) {
+              sc.scrollTop = sc.scrollHeight * 0.7;
+              sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+              await sleep(250);
+              sc.scrollTop = sc.scrollHeight + 3000;
+              sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+            }
+            const moreBtns = Array.from(document.querySelectorAll('.show-more')).filter(b => (b.innerText || '').indexOf('展开') >= 0).slice(0, 6);
+            for (const b of moreBtns) { try { b.click(); } catch (e) {} }
+            await sleep(1100);
+            const curDom = document.querySelectorAll('.parent-comment').length;
+            if (targetCount > 0 && curDom >= targetCount && r >= 3 && moreBtns.length === 0) break;
+            if (curDom <= lastTotal) stagnant++; else stagnant = 0;
+            lastTotal = Math.max(lastTotal, curDom);
+            if (stagnant >= 5 && targetCount === 0) break;
+            if (stagnant >= 8) break;
+          }
+          await sleep(1500);
+
+          const cleanImg = s => String(s || '').replace(/^http:///////, 'https://');
+          const getUser = c => c.user_info || c.userInfo || {};
+          const getSubs = c => c.sub_comments || c.subComments || [];
+          const mainMap = new Map();
+          const pushMain = c => {
+            if (!c || !c.id) return;
+            const u = getUser(c);
+            const prev = mainMap.get(c.id) || { id: c.id, name: u.nickname || u.nickName || '', avatar: cleanImg(u.image || u.avatar), content: c.content || '', likes: Number(c.like_count ?? c.likeCount ?? 0) || 0, ip: c.ip_location || c.ipLocation || '', at: Number(c.create_time ?? c.createTime ?? 0) || 0, pictures: [], isAuthor: (c.show_tags || []).indexOf('is_author') >= 0, _subs: new Map() };
+            if (Array.isArray(c.pictures) && c.pictures.length) prev.pictures = c.pictures;
+            for (const s of getSubs(c)) if (s && s.id) prev._subs.set(s.id, s);
+            mainMap.set(c.id, prev);
+          };
+          for (const c of initialList) pushMain(c);
+
+          let mainApiPages = 0, subApiPages = 0, apiCodeErr = '';
+          for (const x of cap) {
+            if (x.code !== 0) { if (!apiCodeErr) apiCodeErr = x.code + ':' + x.msg; continue; }
+            const arr = x.data?.comments || [];
+            if (x.url.indexOf('comment/sub/page') >= 0) {
+              subApiPages++;
+              for (const s of arr) {
+                // find owning main via target chain (checked later); temporarily store in global pool
+                if (s && s.id) mainMap.get('__orphan_pool__')?.set?.(s.id, s);
+              }
+            } else {
+              mainApiPages++;
+              for (const c of arr) pushMain(c);
+            }
+          }
+          // Collect all subs (embedded + standalone sub/page) into global sub pool then attach by target chain
+          const subPool = new Map();
+          for (const [k, v] of mainMap) for (const [sid, s] of v._subs) subPool.set(sid, s);
+          for (const x of cap) {
+            if (x.code === 0 && x.url.indexOf('comment/sub/page') >= 0) {
+              for (const s of (x.data?.comments || [])) if (s && s.id) subPool.set(s.id, s);
+            }
+          }
+          const allById = new Map();
+          for (const [k, v] of mainMap) allById.set(k, v);
+          for (const [k, v] of subPool) allById.set(k, v);
+
+          const fmtSub = (s, replyToName) => {
+            const u = getUser(s);
+            return { id: s.id || '', name: u.nickname || u.nickName || '', avatar: cleanImg(u.image || u.avatar), content: s.content || '', likes: Number(s.like_count ?? s.likeCount ?? 0) || 0, ip: s.ip_location || s.ipLocation || '', at: Number(s.create_time ?? s.createTime ?? 0) || 0, pictures: Array.isArray(s.pictures) ? s.pictures : [], replyTo: replyToName || '' };
+          };
+          const pickPic = p => {
+            if (!p) return null;
+            if (typeof p === 'string') return cleanImg(p);
+            return cleanImg(p.url_default || p.urlDefault || p.url || (Array.isArray(p.info_list) && (p.info_list.find(i => i.image_scene === 'WB_DFT') || p.info_list[0])?.url) || (Array.isArray(p.infoList) && p.infoList[0]?.url) || '');
+          };
+          const rootOf = (s) => {
+            let cur = s, hops = 0;
+            while (cur && hops < 12) {
+              const tid = cur.target_comment?.id || cur.targetComment?.id || '';
+              if (!tid || mainMap.has(tid)) return tid || '';
+              cur = subPool.get(tid) || null;
+              hops++;
+            }
+            return '';
+          };
+          const out = [];
+          for (const [id, m] of mainMap) {
+            if (String(id).startsWith('__')) continue;
+            const subs = [];
+            for (const [sid, s] of subPool) {
+              const root = rootOf(s);
+              const directMain = s.target_comment?.id && mainMap.has(s.target_comment.id) ? s.target_comment.id : '';
+              if (root === id || (!root && directMain === id)) {
+                const tc = s.target_comment || s.targetComment || {};
+                const tu = tc.user_info || tc.userInfo || {};
+                subs.push(fmtSub(s, directMain ? '' : (tu.nickname || '')));
+              }
+            }
+            subs.sort((a, b) => (a.at || 0) - (b.at || 0));
+            out.push({ id: m.id, name: m.name, avatar: m.avatar, content: m.content, likes: m.likes, ip: m.ip, at: m.at, pictures: (m.pictures || []).map(pickPic).filter(Boolean), isAuthor: m.isAuthor, sub: subs });
+          }
+          out.sort((a, b) => (b.likes - a.likes) || (b.at - a.at));
           const bodyText = document.body?.innerText || '';
           return {
-            finalUrl: location.href, title: n.title || document.title || '', desc: (n.desc || '').slice(0, 200),
-            author: n.user?.nickname || n.user?.nickName || '',
-            liked: ii.likedCount ?? ii.liked_count ?? '', commentCount: ii.commentCount ?? ii.comment_count ?? '',
-            bodyHead: bodyText.slice(0, 160),
-            hasCaptcha: Boolean(document.querySelector('#captcha, [class*="verify"], [class*="captcha"]')) && /验证/.test(bodyText),
-            initialCommentCount: entry?.comments?.list?.length || 0,
+            state: {
+              finalUrl: location.href, title: n.title || document.title || '', desc: (n.desc || '').slice(0, 400),
+              images: (n.imageList || []).map(im => cleanImg(im.urlDefault || im.urlPre || im.infoList?.[0]?.url || '')).filter(Boolean),
+              author: n.user?.nickname || '', liked: ii.likedCount ?? '', commentCount: ii.commentCount ?? '',
+              hasCaptcha: Boolean(document.querySelector('#captcha')) || /安全验证|滑块/.test(bodyText.slice(0, 500)),
+              bodyHead: bodyText.slice(0, 120),
+            },
+            mainApiPages, subApiPages, apiCodeErr,
+            comments: out,
           };
         })()`);
 
-        // Prefer comment API JSON (richest fields incl. pictures), fallback to __INITIAL_STATE__
-        commentApi.sort((a, b) => (b.count || 0) - (a.count || 0));
-        const best = commentApi.find(x => Array.isArray(x.parsed?.data?.comments) && x.parsed.data.comments.length) || null;
-        const pickPic = p => {
-          if (!p) return null;
-          if (typeof p === 'string') return p;
-          if (p.url_default || p.urlDefault || p.url) return p.url_default || p.urlDefault || p.url;
-          if (Array.isArray(p.info_list) && p.info_list.length) return (p.info_list.find(x => x.image_scene === 'WB_DFT') || p.info_list[0])?.url || null;
-          if (Array.isArray(p.infoList) && p.infoList.length) return (p.infoList[0])?.url || null;
-          return Array.isArray(p.urls) ? (p.urls[0]?.url || p.urls[0]) : null;
-        };
-        const norm = c => {
-          const u = c.user_info || c.userInfo || {};
-          const pics = Array.isArray(c.pictures) ? c.pictures.map(pickPic).filter(Boolean) : [];
-          return {
-            id: c.id || '', name: u.nickname || u.nickName || '', avatar: u.image || u.avatar || '',
-            content: c.content || '', likes: Number(c.like_count ?? c.likeCount ?? 0) || 0,
-            ip: c.ip_location || c.ipLocation || '', at: Number(c.create_time ?? c.createTime ?? 0) || 0,
-            pictures: pics,
-            isAuthor: Array.isArray(c.show_tags) && c.show_tags.includes('is_author'),
-            sub: (c.sub_comments || c.subComments || []).map(s => {
-              const su = s.user_info || s.userInfo || {};
-              return { id: s.id || '', name: su.nickname || '', content: s.content || '', likes: Number(s.like_count ?? s.likeCount ?? 0) || 0, ip: s.ip_location || s.ipLocation || '', pictures: (s.pictures || []).map(pickPic).filter(Boolean) };
-            }),
-          };
-        };
-        let comments = best ? best.parsed.data.comments.map(norm) : [];
-        if (!comments.length) {
-          comments = await cdp.evaluate(`(() => {
-            const map = window.__INITIAL_STATE__?.note?.noteDetailMap || {};
-            const entry = Object.values(map)[0] || {};
-            const pick = c => ({ id: c.id || '', name: c.userInfo?.nickname || c.user_info?.nickname || '', content: c.content || '', likes: Number(c.likeCount ?? c.like_count ?? 0) || 0, ip: c.ipLocation || c.ip_location || '', at: c.createTime || c.create_time || 0, pictures: (c.pictures || []).map(p => (typeof p === 'string' ? p : (p.url_default || p.urlDefault || p.url || ''))).filter(Boolean), sub: (c.subComments || c.sub_comments || []).map(s => ({ name: (s.userInfo || s.user_info || {}).nickname || '', content: s.content || '', pictures: (s.pictures || []).map(p => (typeof p === 'string' ? p : (p.url_default || p.url || ''))).filter(Boolean) })) });
-            return (entry.comments?.list || []).map(pick);
-          })()`).catch(() => []);
-        }
-
+        const cmts = scraped?.comments || [];
+        const subTotal = cmts.reduce((n, c) => n + c.sub.length, 0);
+        const picCount = cmts.filter(c => c.pictures.length).length + cmts.reduce((n, c) => n + c.sub.filter(s => s.pictures.length).length, 0);
         results.push({
-          inputUrl: url, ms: Date.now() - t0, ...state,
-          login: await checkLogin(cdp),
-          commentApiSummary: commentApi.map(c => ({ status: c.status, code: c.code, msg: c.msg, count: c.count })),
-          commentSource: best ? 'api' : 'initial_state',
-          totalParsed: comments.length,
-          withPictures: comments.filter(c => c.pictures.length).length,
-          comments: comments.slice(0, 30),
+          inputUrl, ok: true, ms: Date.now() - t0, ...scraped.state,
+          mainApiPages: scraped.mainApiPages, subApiPages: scraped.subApiPages, apiCodeErr: scraped.apiCodeErr,
+          totalMain: cmts.length, totalSub: subTotal, totalAll: cmts.length + subTotal, withPictures: picCount,
+          comments: cmts.slice(0, 60),
         });
       } catch (e) {
-        results.push({ inputUrl: url, ms: Date.now() - t0, ok: false, error: String(e.message || e) });
+        results.push({ inputUrl, ok: false, ms: Date.now() - t0, error: String(e.message || e) });
       } finally {
         cdp.close();
       }
-      await sleep(4500); // polite pacing between notes to reduce risk-control triggers
+      await sleep(4000); // polite pacing to reduce risk-control triggers
     }
 
     const file = path.join(workDir, `scrape-${Date.now()}.json`);
