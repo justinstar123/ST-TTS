@@ -505,7 +505,26 @@ export async function registerXhsCommentsModule(router, ctx) {
     try {
       const srcUserData = process.env.LOCALAPPDATA + '\\Microsoft\\Edge\\User Data';
       const dstUserData = 'C:\\SillyTavern\\data\\xhs-user-profile';
+      // Snapshot C: via VSS so locked Cookies SQLite can be read without closing user's browser
+      const vssPs = `
+$ErrorActionPreference = 'Stop'
+$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = 'C:\\'; Context = 'ClientAccessible' }
+$sh = Get-CimInstance Win32_ShadowCopy -Filter "ID='${r.ShadowID}'"
+$dev = $sh.DeviceObject + '\\'
+$link = 'C:\\SillyTavern\\data\\vss_snap'
+if (Test-Path $link) { cmd /c rmdir $link }
+cmd /c mklink /d $link "$dev" | Out-Null
+$srcBase = Join-Path $link 'Users\\Administrator\\AppData\\Local\\Microsoft\\Edge\\User Data'
+$dst = 'C:\\SillyTavern\\data\\xhs-user-profile'
+New-Item -ItemType Directory -Force -Path (Join-Path $dst 'Default\\Network') | Out-Null
+Copy-Item (Join-Path $srcBase 'Local State') (Join-Path $dst 'Local State') -Force
+Copy-Item (Join-Path $srcBase 'Default\\Network\\Cookies') (Join-Path $dst 'Default\\Network\\Cookies') -Force
+cmd /c rmdir $link
+$sh | Remove-CimInstance
+Write-Output 'VSS_COPY_OK'
+`;
       fs.mkdirSync(path.join(dstUserData, 'Default', 'Network'), { recursive: true });
+      const vssOut = execFileSync('powershell.exe', ['-NoProfile', '-Command', vssPs], { timeout: 45000, windowsHide: true }).toString().trim();
       const copyList = [
         ['Local State', 'Local State'],
         ['Default\\Network\\Cookies', 'Default\\Network\\Cookies'],
