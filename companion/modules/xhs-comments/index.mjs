@@ -641,6 +641,8 @@ export async function registerXhsCommentsModule(router, ctx) {
         '  $lsPath = "' + path.join(tmpDir, 'Local State').replace(/\\/g, '\\\\') + '"',
         '  $ls = Get-Content $lsPath -Raw | ConvertFrom-Json',
         '  $enc = [Convert]::FromBase64String($ls.os_crypt.encrypted_key)',
+        '  if ($enc.Length -gt 5 -and [System.Text.Encoding]::ASCII.GetString($enc, 0, 5) -eq "DPAPI") { $enc = $enc[5..($enc.Length - 1)] }',
+        '  elseif ($enc.Length -gt 4 -and [System.Text.Encoding]::ASCII.GetString($enc, 0, 4) -eq "APPB") { throw ("APPB_ENCRYPTION_NOT_SUPPORTED: " + $enc.Length) }',
         '  $key = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
         '  if ($key.Length -gt 5) { $ascii = [System.Text.Encoding]::ASCII.GetString($key, 0, 5); if ($ascii -eq "DPAPI") { $key = $key[5..($key.Length - 1)] } }',
         '  $hex = ([BitConverter]::ToString($key) -replace "-","")',
