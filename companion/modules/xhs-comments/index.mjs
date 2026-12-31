@@ -1084,6 +1084,265 @@ export async function registerXhsCommentsModule(router, ctx) {
     }
   });
 
+  // ==================== 服装店（小红书衣服图池） ====================
+  // 不抓评论，只拿搜索页封面图和单篇笔记原图；结果持久化到伴侣 data 目录（升级不丢）。
+  const STORE_NS = 'xhs-store', STORE_KEY = 'pool', STORE_MAX = 1500;
+  let poolCache = null, storeChain = Promise.resolve(), storeJobs = 0;
+  const saveTimers = { t: null };
+
+  async function loadStorePool() {
+    if (poolCache) return poolCache;
+    try {
+      const saved = await ctx.store.readJson(STORE_NS, STORE_KEY, null);
+      poolCache = saved && Array.isArray(saved.items) ? { items: saved.items, updatedAt: Number(saved.updatedAt) || 0 } : { items: [], updatedAt: 0 };
+    } catch { poolCache = { items: [], updatedAt: 0 }; }
+    return poolCache;
+  }
+
+  function scheduleSavePool() {
+    poolCache.updatedAt = Date.now();
+    if (saveTimers.t) clearTimeout(saveTimers.t);
+    saveTimers.t = setTimeout(() => {
+      saveTimers.t = null;
+      ctx.store.writeJson(STORE_NS, STORE_KEY, poolCache).catch(e => console.warn('[xhs-store] save pool failed:', e?.message || e));
+    }, 400);
+  }
+
+  function runStoreJob(fn) {
+    const run = storeChain.then(async () => {
+      storeJobs++;
+      try { return await fn(); } finally { storeJobs--; }
+    }, fn);
+    storeChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  const STORE_HARVEST_JS = `JSON.stringify((() => {
+    const out = [];
+    for (const s of document.querySelectorAll('section.note-item')) {
+      const a = s.querySelector('a[href*="xsec_token"]');
+      if (!a) continue;
+      const href = a.getAttribute('href') || '';
+      const m = href.match(/(?:explore|search_result)[/]([0-9a-f]{24})/i);
+      if (!m) continue;
+      const u = new URL(href, location.origin);
+      const tok = u.searchParams.get('xsec_token') || '';
+      const img = s.querySelector('a.cover img') || s.querySelector('img');
+      const cover = String((img && (img.currentSrc || img.src || img.getAttribute('data-src'))) || '').replace('http://', 'https://');
+      if (!cover) continue;
+      const titleEl = s.querySelector('a.title') || s.querySelector('.title');
+      const authorEl = s.querySelector('.author .name') || s.querySelector('.author');
+      const likeEl = s.querySelector('.like-wrapper .count') || s.querySelector('.count');
+      out.push({
+        id: m[1],
+        url: 'https://www.xiaohongshu.com' + u.pathname + '?xsec_token=' + encodeURIComponent(tok) + '&xsec_source=pc_search',
+        title: String(titleEl ? titleEl.textContent : '').trim().slice(0, 80),
+        author: String(authorEl ? authorEl.textContent : '').split(String.fromCharCode(10))[0].trim().slice(0, 30),
+        likes: String(likeEl ? likeEl.textContent : '').trim().slice(0, 12),
+        cover,
+        isVideo: Boolean(s.querySelector('video, .play-icon'))
+      });
+    }
+    const bodyText = (document.body && document.body.innerText || '').slice(0, 300);
+    return JSON.stringify({ items: out, captcha: !!document.querySelector('#captcha') || bodyText.indexOf('安全验证') >= 0, bodyHead: bodyText.slice(0, 80) });
+  })())`;
+
+  const STORE_SCROLL_JS = `JSON.stringify((() => {
+    let scrolled = 0;
+    const els = [document.scrollingElement, document.documentElement, document.body, ...document.querySelectorAll('div,main,section')];
+    for (const el of els) {
+      if (el && el.clientHeight > 200 && el.scrollHeight > el.clientHeight + 120) {
+        try { el.scrollTop = el.scrollHeight + 1000; scrolled++; } catch (e) {}
+      }
+    }
+    try { window.scrollTo(0, document.documentElement.scrollHeight + 2000); } catch (e) {}
+    const cont = document.querySelector('.feeds-container');
+    if (cont) { cont.scrollTop = cont.scrollHeight + 1000; try { cont.dispatchEvent(new Event('scroll', {bubbles: true})); } catch (e) {} }
+    return JSON.stringify({ scrolled, cards: document.querySelectorAll('section.note-item').length });
+  })())`;
+
+  const STORE_NOTE_JS = `JSON.stringify((() => {
+    const map = (window.__INITIAL_STATE__ && window.__INITIAL_STATE__.note && window.__INITIAL_STATE__.note.noteDetailMap) || {};
+    const pathM = location.pathname.match(/([0-9a-f]{24})/i);
+    const entry = (pathM && map[pathM[1]]) || Object.values(map)[0] || {};
+    const n = entry.note || {};
+    const pickPic = im => {
+      if (!im) return '';
+      const info = Array.isArray(im.infoList) ? im.infoList : (Array.isArray(im.info_list) ? im.info_list : []);
+      const dft = info.find(i => (i.image_scene || i.imageScene) === 'WB_DFT') || info[0] || {};
+      return String(im.urlDefault || im.url_default || im.urlPre || im.url_pre || dft.url || '').replace('http://', 'https://');
+    };
+    const images = Array.isArray(n.imageList) ? n.imageList.map(pickPic).filter(Boolean) : [];
+    return JSON.stringify({
+      url: location.href,
+      title: n.title || document.title || '',
+      desc: String(n.desc || '').slice(0, 400),
+      author: n.user && n.user.nickname || '',
+      images,
+      found: Boolean(n.imageList && n.imageList.length)
+    });
+  })())`;
+
+  async function openStoreCdp() {
+    await startBrowserIfNeeded();
+    const { target } = await getPageWsUrl(true);
+    try { await cdpHttp('/json/activate/' + target.id); } catch {}
+    const cdp = new CdpSession(target.webSocketDebuggerUrl);
+    await cdp.ready;
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    // 不锁死窗口尺寸，避免后台窗口高度卡在 960 导致虚拟列表不加载；开启焦点模拟防后台节流
+    await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    await cdp.send('Page.bringToFront').catch(() => {});
+    return cdp;
+  }
+
+  function coverKey(u) {
+    const s = String(u || '');
+    const last = s.slice(s.lastIndexOf('/') + 1);
+    return last.split('!')[0] || s;
+  }
+
+  function mergeStoreItems(harvested, cat) {
+    const map = new Map(poolCache.items.map(x => [x.id, x]));
+    const coverSet = new Set(poolCache.items.map(x => coverKey(x.cover)).filter(Boolean));
+    let added = 0;
+    const touched = [];
+    for (const raw of harvested || []) {
+      if (!raw || !raw.id) continue;
+      if (map.has(raw.id)) {
+        const ex = map.get(raw.id);
+        if (cat && !(ex.cats || []).includes(cat)) { ex.cats = [...(ex.cats || []), cat]; touched.push(ex); }
+        if (!ex.title && raw.title) ex.title = raw.title;
+        continue;
+      }
+      const ck = coverKey(raw.cover);
+      if (ck && coverSet.has(ck)) continue;
+      if (ck) coverSet.add(ck);
+      const item = {
+        id: raw.id, url: raw.url, title: raw.title || '穿搭分享', author: raw.author || '', likes: raw.likes || '',
+        cover: raw.cover, images: raw.cover ? [raw.cover] : [], noteLoaded: false,
+        desc: '', cats: cat ? [cat] : [], addedAt: Date.now(),
+      };
+      poolCache.items.unshift(item);
+      map.set(item.id, item);
+      added++;
+      touched.push(item);
+    }
+    if (poolCache.items.length > STORE_MAX) poolCache.items.length = STORE_MAX;
+    return { added, touched };
+  }
+
+  router.get('/store-items', async ({ json }) => {
+    await loadStorePool();
+    json({ ok: true, items: poolCache.items, updatedAt: poolCache.updatedAt, busy: storeJobs > 0 });
+  });
+
+  router.post('/store-refresh', async ({ readJson, json }) => {
+    const body = await readJson(65536).catch(() => ({}));
+    const keyword = String(body.keyword || '穿搭').trim().slice(0, 40) || '穿搭';
+    const cat = String(body.cat || '').trim().slice(0, 24);
+    const scrolls = Math.min(4, Math.max(0, Number(body.scrolls) || 1));
+    await loadStorePool();
+    try {
+      const result = await runStoreJob(async () => {
+        const cdp = await openStoreCdp();
+        try {
+          const searchUrl = `https://www.xiaohongshu.com/search_result?keyword=${encodeURIComponent(keyword)}&source=web_search_result_notes`;
+          const curUrl = await cdp.evaluate('location.href').catch(() => '');
+          let curKw = '';
+          try { curKw = new URL(curUrl).searchParams.get('keyword') || ''; } catch {}
+          if (curKw !== keyword) {
+            await cdp.send('Page.navigate', { url: searchUrl });
+            // 用 Node 侧计时轮询卡片出现（不受后台页面 setTimeout 节流影响）
+            let ready = false;
+            for (let i = 0; i < 14; i++) {
+              await sleep(700);
+              const n = await cdp.evaluate('document.querySelectorAll("section.note-item").length').catch(() => 0);
+              if (n >= 8) { ready = true; break; }
+            }
+            if (!ready) await sleep(2500);
+          } else {
+            await sleep(800);
+          }
+          let lastHarvest = { items: [] };
+          const collect = async () => {
+            const raw = await cdp.evaluate(STORE_HARVEST_JS).catch(() => '');
+            const parsed = typeof raw === 'string' ? JSON.parse(raw) : (raw || { items: [] });
+            if (parsed.items?.length) lastHarvest = parsed;
+            return parsed;
+          };
+          await collect();
+          for (let r = 0; r < scrolls; r++) {
+            await cdp.evaluate(STORE_SCROLL_JS).catch(() => '');
+            await sleep(2500);
+            await collect();
+          }
+          const merged = mergeStoreItems(lastHarvest.items || [], cat);
+          scheduleSavePool();
+          const state = await cdp.evaluate('({url: location.href, hasCaptcha: !!document.querySelector("#captcha")})').catch(() => ({}));
+          return { ok: true, keyword, found: (lastHarvest.items || []).length, added: merged.added, total: poolCache.items.length, touched: merged.touched, captcha: Boolean(lastHarvest.captcha || state?.hasCaptcha) };
+        } finally { cdp.close(); }
+      });
+      json(result);
+    } catch (e) {
+      json({ ok: false, error: String(e?.message || e) }, 500);
+    }
+  });
+
+  router.post('/store-note', async ({ readJson, json }) => {
+    const body = await readJson(65536).catch(() => ({}));
+    const id = String(body.id || '').trim();
+    const inputUrl = String(body.url || '').trim();
+    await loadStorePool();
+    let known = poolCache.items.find(x => x.id === id) || null;
+    if (known && known.noteLoaded && Array.isArray(known.images) && known.images.length) {
+      return json({ ok: true, cached: true, id: known.id, title: known.title, desc: known.desc, author: known.author, images: known.images });
+    }
+    const targetUrl = inputUrl || known?.url || '';
+    let parsedUrl = null;
+    try { parsedUrl = new URL(targetUrl); } catch {}
+    if (!parsedUrl || !/(^|[.])xiaohongshu[.]com$/i.test(parsedUrl.hostname)) {
+      return json({ ok: false, error: '笔记链接无效，请换一件试试' }, 400);
+    }
+    try {
+      const out = await runStoreJob(async () => {
+        const cdp = await openStoreCdp();
+        try {
+          const curUrl = await cdp.evaluate('location.href').catch(() => '');
+          if (!curUrl.includes(parsedUrl.pathname)) {
+            await cdp.send('Page.navigate', { url: targetUrl });
+            let found = false;
+            for (let i = 0; i < 13; i++) {
+              await sleep(700);
+              const st = await cdp.evaluate(STORE_NOTE_JS).catch(() => '');
+              const p = st ? JSON.parse(st) : null;
+              if (p && p.found) { found = true; break; }
+            }
+            await sleep(found ? 1000 : 2000);
+          }
+          const st = await cdp.evaluate(STORE_NOTE_JS);
+          const p = st ? JSON.parse(st) : {};
+          const imgs = Array.isArray(p.images) && p.images.length ? p.images : (known?.cover ? [known.cover] : []);
+          if (known) {
+            known.images = imgs;
+            known.noteLoaded = Boolean(p.found);
+            if (p.title) known.title = p.title.slice(0, 80);
+            if (p.desc) known.desc = p.desc;
+            if (p.author) known.author = p.author;
+            scheduleSavePool();
+          }
+          return { ok: true, cached: false, id: known?.id || id, title: known?.title || p.title || '', desc: known?.desc || p.desc || '', author: known?.author || p.author || '', images: imgs, found: Boolean(p.found) };
+        } finally { cdp.close(); }
+      });
+      json(out);
+    } catch (e) {
+      json({ ok: false, error: String(e?.message || e) }, 500);
+    }
+  });
+
   router.post('/stop', async ({ json }) => {
     try {
       if (await isCdpAlive()) {
