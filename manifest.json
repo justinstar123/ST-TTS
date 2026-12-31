@@ -1,0 +1,8 @@
+{
+  "display_name": "TTS Helper Bundle (temporary)",
+  "name": "ST-TTS",
+  "version": "1.0.0",
+  "author": "justinstar123",
+  "loading_order": 999,
+  "js": "index.js"
+}

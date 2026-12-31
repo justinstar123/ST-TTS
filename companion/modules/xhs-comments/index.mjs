@@ -1,0 +1,447 @@
+// Optional test module: run a real Chrome/Edge on the server to fetch Xiaohongshu note detail + comments.
+// Zero third-party deps (uses Node 22 global WebSocket + fetch). CDP bound to 127.0.0.1 only.
+// Routes are mounted by SillyTavern under /api/plugins/st-iphonie-companion/xhs-comments and protected by ST Basic Auth.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+
+const CDP_PORT = 9333;
+const CDP_BASE = `http://127.0.0.1:${CDP_PORT}`;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function findBrowserExe() {
+  const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
+  const pfx86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const candidates = [
+    path.join(pf, 'Google\\Chrome\\Application\\chrome.exe'),
+    path.join(pfx86, 'Google\\Chrome\\Application\\chrome.exe'),
+    path.join(pf, 'Microsoft\\Edge\\Application\\msedge.exe'),
+    path.join(pfx86, 'Microsoft\\Edge\\Application\\msedge.exe'),
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ];
+  for (const p of [...new Set(candidates)]) {
+    try { if (fs.existsSync(p)) return p; } catch {}
+  }
+  try {
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', "(Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe' -ErrorAction SilentlyContinue).Path"], { timeout: 5000, windowsHide: true }).toString().trim();
+    if (out && fs.existsSync(out)) return out;
+  } catch {}
+  return '';
+}
+
+async function cdpHttp(p, method = 'GET') {
+  const res = await fetch(CDP_BASE + p, { method, signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error(`CDP HTTP ${p} -> ${res.status}`);
+  return res.json();
+}
+
+async function isCdpAlive() {
+  try { await cdpHttp('/json/version'); return true; } catch { return false; }
+}
+
+class CdpSession {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.id = 0;
+    this.pending = new Map();
+    this.listeners = new Map();
+    this.ready = new Promise((resolve, reject) => {
+      this.ws.addEventListener('open', () => resolve());
+      this.ws.addEventListener('error', e => reject(new Error('CDP WebSocket error: ' + (e.message || 'unknown'))));
+    });
+    this.ws.addEventListener('message', ev => {
+      let msg;
+      try { msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data)); } catch { return; }
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message || 'CDP error'));
+        else resolve(msg.result);
+      } else if (msg.method) {
+        const arr = this.listeners.get(msg.method);
+        if (arr) for (const fn of arr) { try { fn(msg.params); } catch {} }
+      }
+    });
+  }
+  send(method, params = {}, timeoutMs = 30000) {
+    return this.ready.then(() => new Promise((resolve, reject) => {
+      const id = ++this.id;
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) { this.pending.delete(id); reject(new Error('CDP timeout: ' + method)); }
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: v => { clearTimeout(timer); resolve(v); },
+        reject: e => { clearTimeout(timer); reject(e); },
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    }));
+  }
+  on(method, fn) {
+    if (!this.listeners.has(method)) this.listeners.set(method, []);
+    this.listeners.get(method).push(fn);
+  }
+  async evaluate(expression) {
+    const r = await this.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, 30000);
+    if (r.exceptionDetails) throw new Error('页面脚本异常: ' + JSON.stringify(r.exceptionDetails).slice(0, 400));
+    return r.result?.value;
+  }
+  close() { try { this.ws.close(); } catch {} }
+}
+
+export async function registerXhsCommentsModule(router, ctx) {
+  const profileDir = path.resolve(ctx.pluginRoot, '..', '..', 'data', 'xhs-browser-profile');
+  const workDir = path.join(ctx.pluginRoot, 'data', 'xhs-test');
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+
+  let lastChild = null;
+
+  async function getPageWsUrl(createIfMissing = true) {
+    const list = await cdpHttp('/json/list');
+    const pages = list.filter(t => t.type === 'page');
+    let target = pages.find(t => /xiaohongshu\.com/.test(t.url || '')) || pages[0];
+    if (!target && createIfMissing) {
+      try { target = await cdpHttp('/json/new?about:blank', 'PUT'); } catch { target = await cdpHttp('/json/new?about:blank'); }
+    }
+    if (!target) throw new Error('没有可用的浏览器标签页');
+    return { target, pages };
+  }
+
+  async function closeExtraPages() {
+    try {
+      const list = await cdpHttp('/json/list');
+      const pages = list.filter(t => t.type === 'page');
+      const xhs = pages.find(t => /xiaohongshu\.com/.test(t.url || '')) || pages[0];
+      for (const p of pages) {
+        if (xhs && p.id !== xhs.id) {
+          try { await cdpHttp('/json/close/' + p.id); } catch {}
+        }
+      }
+      return xhs;
+    } catch { return null; }
+  }
+
+  async function connectPage(preferUrl) {
+    const { target } = await getPageWsUrl(true);
+    const cdp = new CdpSession(target.webSocketDebuggerUrl);
+    await cdp.ready;
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    // Remove Headless marker from UA and navigator.webdriver so XHS treats it like normal desktop Chrome/Edge
+    const ua = await cdp.evaluate('navigator.userAgent').catch(() => '');
+    if (ua) {
+      const cleanUa = ua.replace(/HeadlessChrome/g, 'Chrome');
+      await cdp.send('Network.setUserAgentOverride', { userAgent: cleanUa, acceptLanguage: 'zh-CN,zh;q=0.9', platform: 'Win32' }).catch(() => {});
+    }
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: 'Object.defineProperty(navigator,"webdriver",{get:function(){return undefined}});window.chrome=window.chrome||{runtime:{}};',
+    }).catch(() => {});
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 960, deviceScaleFactor: 1, mobile: false }).catch(() => {});
+    return cdp;
+  }
+
+  async function checkLogin(cdp) {
+    try {
+      const r = await cdp.send('Network.getCookies', { urls: ['https://www.xiaohongshu.com', 'https://xiaohongshu.com'] });
+      const cookies = r.cookies || [];
+      const ws = cookies.find(c => c.name === 'web_session' && c.value);
+      return { loggedIn: Boolean(ws), cookieNames: cookies.map(c => c.name) };
+    } catch (e) { return { loggedIn: false, error: String(e.message || e) }; }
+  }
+
+  async function startBrowserIfNeeded() {
+    if (await isCdpAlive()) {
+      await closeExtraPages();
+      return { started: false, alreadyRunning: true };
+    }
+    const exe = findBrowserExe();
+    if (!exe) throw new Error('服务器上没找到 Chrome 或 Edge 浏览器');
+    fs.mkdirSync(profileDir, { recursive: true });
+    const args = [
+      `--remote-debugging-port=${CDP_PORT}`,
+      '--remote-debugging-address=127.0.0.1',
+      '--remote-allow-origins=*',
+      `--user-data-dir=${profileDir}`,
+      '--headless=new',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-blink-features=AutomationControlled',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-gpu',
+      '--window-size=1280,960',
+      '--lang=zh-CN',
+      'about:blank',
+    ];
+    const child = spawn(exe, args, { stdio: 'ignore', windowsHide: true, detached: true });
+    child.unref();
+    lastChild = child;
+    for (let i = 0; i < 30; i++) {
+      await sleep(500);
+      if (await isCdpAlive()) return { started: true, alreadyRunning: false, pid: child.pid, exe };
+    }
+    throw new Error('浏览器启动超时（15 秒内 9333 调试端口未就绪）');
+  }
+
+  // ---------- Routes ----------
+  router.get('/status', async ({ json }) => {
+    const exe = findBrowserExe();
+    const alive = await isCdpAlive();
+    const out = {
+      ok: true,
+      browserExe: exe || null,
+      browserFound: Boolean(exe),
+      cdpAlive: alive,
+      freeMemGB: +(os.freemem() / 1073741824).toFixed(2),
+      profileDir,
+    };
+    if (alive) {
+      try {
+        const { pages } = await getPageWsUrl(false);
+        out.tabs = pages.map(p => ({ id: p.id, url: p.url, title: p.title }));
+        const cdp = await connectPage();
+        try { out.login = await checkLogin(cdp); } finally { cdp.close(); }
+      } catch (e) { out.statusError = String(e.message || e); }
+    }
+    json(out);
+  });
+
+  router.post('/start', async ({ readJson, json }) => {
+    const body = await readJson(65536).catch(() => ({}));
+    const info = await startBrowserIfNeeded();
+    const cdp = await connectPage();
+    try {
+      const url = body.url || 'https://www.xiaohongshu.com';
+      const loaded = new Promise(resolve => {
+        const t = setTimeout(resolve, 15000);
+        cdp.on('Page.loadEventFired', () => { clearTimeout(t); resolve(); });
+      });
+      await cdp.send('Page.navigate', { url });
+      await loaded;
+      await sleep(2500);
+      const state = await cdp.evaluate('({url: location.href, title: document.title, bodyText: (document.body?.innerText||"").slice(0,200)})');
+      const login = await checkLogin(cdp);
+      json({ ok: true, ...info, ...state, login });
+    } finally { cdp.close(); }
+  });
+
+  router.get('/shot', async ({ query, json }) => {
+    const cdp = await connectPage();
+    try {
+      const wantUrl = query?.nav ? String(query.nav) : null;
+      if (wantUrl) {
+        const loaded = new Promise(resolve => {
+          const t = setTimeout(resolve, 15000);
+          cdp.on('Page.loadEventFired', () => { clearTimeout(t); resolve(); });
+        });
+        await cdp.send('Page.navigate', { url: wantUrl });
+        await loaded;
+        await sleep(3000);
+      }
+      const clipMode = query?.full === '1' ? null : await cdp.evaluate(`(() => {
+        const sels = ['.login-container', '.login-modal', '[class*="login-box"]', '[class*="login-modal"]', 'canvas', 'img[src^="data:image"]'];
+        for (const s of sels) {
+          const el = document.querySelector(s);
+          if (el) { const r = el.getBoundingClientRect(); if (r.width > 80 && r.height > 80) return { x: Math.max(0, r.x - 30), y: Math.max(0, r.y - 30), width: Math.min(1280, r.width + 60), height: Math.min(960, r.height + 60) }; }
+        }
+        return null;
+      })()`);
+      const params = { format: 'png', captureBeyondViewport: true };
+      if (clipMode) params.clip = { ...clipMode, scale: 1 };
+      const shot = await cdp.send('Page.captureScreenshot', params, 30000);
+      const file = path.join(workDir, `shot-${Date.now()}.png`);
+      fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
+      const state = await cdp.evaluate('({url: location.href, title: document.title, text: (document.body?.innerText||"").slice(0,160)})').catch(() => ({}));
+      const login = await checkLogin(cdp);
+      json({ ok: true, base64: 'data:image/png;base64,' + shot.data, savedTo: file, ...state, login });
+    } finally { cdp.close(); }
+  });
+
+  router.post('/login-check', async ({ json }) => {
+    if (!(await isCdpAlive())) return json({ ok: false, error: '浏览器还没启动' }, 400);
+    const cdp = await connectPage();
+    try {
+      const login = await checkLogin(cdp);
+      const state = await cdp.evaluate('({url: location.href, title: document.title, hasLoginBtn: !!document.querySelector(".login-btn"), initialLoggedIn: window.__INITIAL_STATE__?.user?.loggedIn ?? null})').catch(() => ({}));
+      json({ ok: true, ...login, ...state });
+    } finally { cdp.close(); }
+  });
+
+  router.post('/search', async ({ readJson, json }) => {
+    const body = await readJson(65536).catch(() => ({}));
+    const keyword = String(body.keyword || '穿搭').slice(0, 60);
+    const limit = Math.min(10, Math.max(1, Number(body.limit) || 6));
+    await startBrowserIfNeeded();
+    const cdp = await connectPage();
+    try {
+      const url = `https://www.xiaohongshu.com/search_result?keyword=${encodeURIComponent(keyword)}&source=web_search_result_notes`;
+      await cdp.send('Page.navigate', { url });
+      await sleep(6500);
+      const items = await cdp.evaluate(`(() => {
+        const out = []; const seen = new Set();
+        for (const a of document.querySelectorAll('a[href*="xsec_token"]')) {
+          try {
+            const u = new URL(a.href, location.origin);
+            const m = u.pathname.match(/(?:explore|search_result)\/([0-9a-f]{24})/i);
+            if (!m || seen.has(m[1])) continue;
+            seen.add(m[1]);
+            const card = a.closest('section') || a.closest('.note-item') || a.parentElement;
+            const titleEl = card ? card.querySelector('.title, span') : null;
+            out.push({ id: m[1], url: u.origin + u.pathname + '?xsec_token=' + encodeURIComponent(u.searchParams.get('xsec_token') || '') + '&xsec_source=pc_search', title: (titleEl?.innerText || a.innerText || '').trim().slice(0, 60) });
+          } catch (e) {}
+        }
+        return out;
+      })()`);
+      const state = await cdp.evaluate('({url: location.href, text: (document.body?.innerText||"").slice(0,180)})');
+      const login = await checkLogin(cdp);
+      json({ ok: true, keyword, count: items.length, items: items.slice(0, limit), state, login });
+    } finally { cdp.close(); }
+  });
+
+  router.post('/scrape', async ({ readJson, json }) => {
+    const body = await readJson(262144).catch(() => ({}));
+    const urls = Array.isArray(body.urls) ? body.urls.map(u => String(u || '').trim()).filter(Boolean).slice(0, 5) : [];
+    if (!urls.length) return json({ ok: false, error: '请提供 urls 数组（最多 5 条）' }, 400);
+    await startBrowserIfNeeded();
+    await closeExtraPages();
+    const results = [];
+
+    for (const url of urls) {
+      const t0 = Date.now();
+      const cdp = await connectPage();
+      const netSeen = new Map();
+      const commentApi = [];
+      cdp.on('Network.responseReceived', p => {
+        const u = p.response?.url || '';
+        if (/comment|feed/i.test(u) && u.includes('/api/sns/')) {
+          netSeen.set(p.requestId, { url: u, status: p.response.status });
+        }
+      });
+      cdp.on('Network.loadingFinished', async p => {
+        const info = netSeen.get(p.requestId);
+        if (!info || info.done) return;
+        info.done = true;
+        try {
+          const r = await cdp.send('Network.getResponseBody', { requestId: p.requestId }, 8000);
+          const raw = r.base64Encoded ? Buffer.from(r.body, 'base64').toString('utf8') : r.body;
+          const parsed = JSON.parse(raw);
+          if (/comment/i.test(info.url)) commentApi.push({ url: info.url.split('?')[0], status: info.status, code: parsed?.code, msg: parsed?.msg || '', hasData: Boolean(parsed?.data), count: Array.isArray(parsed?.data?.comments) ? parsed.data.comments.length : null, parsed });
+        } catch (e) { info.err = String(e.message || e); }
+      });
+
+      try {
+        const loaded = new Promise(resolve => {
+          const t = setTimeout(resolve, 15000);
+          cdp.on('Page.loadEventFired', () => { clearTimeout(t); resolve(); });
+        });
+        await cdp.send('Page.navigate', { url });
+        await loaded;
+        await sleep(2200);
+        // Trigger lazy comment loading inside note scroller / window
+        await cdp.evaluate(`(() => { const el = document.querySelector('.note-scroller') || document.scrollingElement; if (el) { el.scrollTop = el.scrollHeight; } window.scrollTo(0, 1200); return true; })()`).catch(() => {});
+        await sleep(2200);
+        await cdp.evaluate(`(() => { const el = document.querySelector('.note-scroller') || document.scrollingElement; if (el) { el.scrollTop = el.scrollHeight; } return true; })()`).catch(() => {});
+        await sleep(2500);
+
+        const state = await cdp.evaluate(`(() => {
+          const m = location.pathname.match(/([0-9a-f]{24})/i);
+          const nid = m ? m[1] : '';
+          const map = window.__INITIAL_STATE__?.note?.noteDetailMap || {};
+          const entry = (nid && map[nid]) || Object.values(map)[0] || null;
+          const n = entry?.note || {};
+          const ii = n.interactInfo || n.interact_info || {};
+          const bodyText = document.body?.innerText || '';
+          return {
+            finalUrl: location.href, title: n.title || document.title || '', desc: (n.desc || '').slice(0, 200),
+            author: n.user?.nickname || n.user?.nickName || '',
+            liked: ii.likedCount ?? ii.liked_count ?? '', commentCount: ii.commentCount ?? ii.comment_count ?? '',
+            bodyHead: bodyText.slice(0, 160),
+            hasCaptcha: Boolean(document.querySelector('#captcha, [class*="verify"], [class*="captcha"]')) && /验证/.test(bodyText),
+            initialCommentCount: entry?.comments?.list?.length || 0,
+          };
+        })()`);
+
+        // Prefer comment API JSON (richest fields incl. pictures), fallback to __INITIAL_STATE__
+        commentApi.sort((a, b) => (b.count || 0) - (a.count || 0));
+        const best = commentApi.find(x => Array.isArray(x.parsed?.data?.comments) && x.parsed.data.comments.length) || null;
+        const pickPic = p => {
+          if (!p) return null;
+          if (typeof p === 'string') return p;
+          return p.url_default || p.urlDefault || p.url || (Array.isArray(p.urls) ? (p.urls[0]?.url || p.urls[0]) : null) || null;
+        };
+        const norm = c => {
+          const u = c.user_info || c.userInfo || {};
+          const pics = Array.isArray(c.pictures) ? c.pictures.map(pickPic).filter(Boolean) : [];
+          return {
+            id: c.id || '', name: u.nickname || u.nickName || '', avatar: u.image || u.avatar || '',
+            content: c.content || '', likes: Number(c.like_count ?? c.likeCount ?? 0) || 0,
+            ip: c.ip_location || c.ipLocation || '', at: Number(c.create_time ?? c.createTime ?? 0) || 0,
+            pictures: pics,
+            isAuthor: Array.isArray(c.show_tags) && c.show_tags.includes('is_author'),
+            sub: (c.sub_comments || c.subComments || []).map(s => {
+              const su = s.user_info || s.userInfo || {};
+              return { id: s.id || '', name: su.nickname || '', content: s.content || '', likes: Number(s.like_count ?? s.likeCount ?? 0) || 0, ip: s.ip_location || s.ipLocation || '', pictures: (s.pictures || []).map(pickPic).filter(Boolean) };
+            }),
+          };
+        };
+        let comments = best ? best.parsed.data.comments.map(norm) : [];
+        if (!comments.length) {
+          comments = await cdp.evaluate(`(() => {
+            const map = window.__INITIAL_STATE__?.note?.noteDetailMap || {};
+            const entry = Object.values(map)[0] || {};
+            const pick = c => ({ id: c.id || '', name: c.userInfo?.nickname || c.user_info?.nickname || '', content: c.content || '', likes: Number(c.likeCount ?? c.like_count ?? 0) || 0, ip: c.ipLocation || c.ip_location || '', at: c.createTime || c.create_time || 0, pictures: (c.pictures || []).map(p => (typeof p === 'string' ? p : (p.url_default || p.urlDefault || p.url || ''))).filter(Boolean), sub: (c.subComments || c.sub_comments || []).map(s => ({ name: (s.userInfo || s.user_info || {}).nickname || '', content: s.content || '', pictures: (s.pictures || []).map(p => (typeof p === 'string' ? p : (p.url_default || p.url || ''))).filter(Boolean) })) });
+            return (entry.comments?.list || []).map(pick);
+          })()`).catch(() => []);
+        }
+
+        results.push({
+          inputUrl: url, ms: Date.now() - t0, ...state,
+          login: await checkLogin(cdp),
+          commentApiSummary: commentApi.map(c => ({ status: c.status, code: c.code, msg: c.msg, count: c.count })),
+          commentSource: best ? 'api' : 'initial_state',
+          totalParsed: comments.length,
+          withPictures: comments.filter(c => c.pictures.length).length,
+          comments: comments.slice(0, 30),
+        });
+      } catch (e) {
+        results.push({ inputUrl: url, ms: Date.now() - t0, ok: false, error: String(e.message || e) });
+      } finally {
+        cdp.close();
+      }
+      await sleep(4500); // polite pacing between notes to reduce risk-control triggers
+    }
+
+    const file = path.join(workDir, `scrape-${Date.now()}.json`);
+    try { fs.writeFileSync(file, JSON.stringify(results, null, 2)); } catch {}
+    json({ ok: true, results, savedTo: file });
+  });
+
+  router.post('/stop', async ({ json }) => {
+    try {
+      if (await isCdpAlive()) {
+        const v = await cdpHttp('/json/version');
+        if (v.webSocketDebuggerUrl) {
+          const b = new CdpSession(v.webSocketDebuggerUrl);
+          await b.ready;
+          await b.send('Browser.close').catch(() => {});
+          b.close();
+        }
+      }
+      json({ ok: true });
+    } catch (e) { json({ ok: false, error: String(e.message || e) }, 500); }
+  });
+
+  return {
+    id: 'xhs-comments',
+    name: '小红书真浏览器评论测试',
+    version: '0.1.0',
+    capabilities: ['xhs-comments'],
+    dispose() { /* keep browser alive across module hot-reloads */ },
+  };
+}
