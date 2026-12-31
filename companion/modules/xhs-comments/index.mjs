@@ -484,16 +484,16 @@ export async function registerXhsCommentsModule(router, ctx) {
       const t0 = Date.now();
       let finalDom = null;
       while (Date.now() - t0 < secs * 1000) {
-        await sleep(2500);
+        await sleep(2000);
         try {
           const st = await cdp.evaluate(`(() => {
-            const links = Array.from(document.querySelectorAll('a[href*="/user/profile/"]')).map(a => a.href);
-            const txt = document.body ? document.body.innerText.slice(0, 260) : '';
-            const modalTxt = (document.querySelector('.login-container, .reds-modal, [class*="login"]')?.innerText || '').slice(0, 160);
-            return { hasProfileLink: links.length > 0, links: links.slice(0, 3), modalTxt, text: txt };
+            const redBtns = Array.from(document.querySelectorAll('.side-bar *')).filter(e => e.children.length === 0 && e.innerText && e.innerText.trim() === '登录').length;
+            const modalTxt = (document.querySelector('.login-container')?.innerText || '').slice(0, 120).replace(/\\n+/g, ' | ');
+            let lv = null; try { const l = window.__INITIAL_STATE__.user.loggedIn; lv = (l && typeof l === 'object') ? (l.value ?? l._value) : l; } catch(e) {}
+            return { redLoginBtns: redBtns, lv: lv, modalTxt };
           })()`);
           finalDom = st;
-          if (st.hasProfileLink) break;
+          if (st.redLoginBtns === 0 && st.lv !== false) break;
         } catch {}
       }
       const cookies = await cdp.send('Network.getCookies', { urls: ['https://www.xiaohongshu.com'] });
