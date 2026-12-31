@@ -379,7 +379,7 @@ export async function registerXhsCommentsModule(router, ctx) {
           }
           await sleep(1500);
 
-          const cleanImg = s => String(s || '').replace(/^http:///////, 'https://');
+          const cleanImg = s => String(s || '').replace('http://', 'https://');
           const getUser = c => c.user_info || c.userInfo || {};
           const getSubs = c => c.sub_comments || c.subComments || [];
           const mainMap = new Map();
