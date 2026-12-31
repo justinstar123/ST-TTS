@@ -268,7 +268,7 @@ export async function registerXhsCommentsModule(router, ctx) {
     const cdp = await connectPage();
     try {
       const login = await checkLogin(cdp);
-      const state = await cdp.evaluate('({url: location.href, title: document.title, hasLoginBtn: !!document.querySelector(".login-btn"), initialLoggedIn: window.__INITIAL_STATE__?.user?.loggedIn ?? null})').catch(() => ({}));
+      const state = await cdp.evaluate('({url: location.href, title: document.title, hasLoginBtn: !!document.querySelector(".login-btn"), nick: (document.querySelector(".user-info .user-name, .reds-dropdown .user-name, .user-name, .nickname")?.innerText || "").trim().slice(0,40), initialLoggedIn: window.__INITIAL_STATE__?.user?.loggedIn ?? null})').catch(() => ({}));
       json({ ok: true, ...login, ...state });
     } finally { cdp.close(); }
   });
@@ -288,7 +288,7 @@ export async function registerXhsCommentsModule(router, ctx) {
         for (const a of document.querySelectorAll('a[href*="xsec_token"]')) {
           try {
             const u = new URL(a.href, location.origin);
-            const m = u.pathname.match(/(?:explore|search_result)\/([0-9a-f]{24})/i);
+            const m = u.pathname.match(/(?:explore|search_result)[/]([0-9a-f]{24})/i);
             if (!m || seen.has(m[1])) continue;
             seen.add(m[1]);
             const card = a.closest('section') || a.closest('.note-item') || a.parentElement;
@@ -373,7 +373,10 @@ export async function registerXhsCommentsModule(router, ctx) {
         const pickPic = p => {
           if (!p) return null;
           if (typeof p === 'string') return p;
-          return p.url_default || p.urlDefault || p.url || (Array.isArray(p.urls) ? (p.urls[0]?.url || p.urls[0]) : null) || null;
+          if (p.url_default || p.urlDefault || p.url) return p.url_default || p.urlDefault || p.url;
+          if (Array.isArray(p.info_list) && p.info_list.length) return (p.info_list.find(x => x.image_scene === 'WB_DFT') || p.info_list[0])?.url || null;
+          if (Array.isArray(p.infoList) && p.infoList.length) return (p.infoList[0])?.url || null;
+          return Array.isArray(p.urls) ? (p.urls[0]?.url || p.urls[0]) : null;
         };
         const norm = c => {
           const u = c.user_info || c.userInfo || {};
