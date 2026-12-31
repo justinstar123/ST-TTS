@@ -509,7 +509,7 @@ export async function registerXhsCommentsModule(router, ctx) {
       const vssLines = [
         '$ErrorActionPreference = "Stop"',
         '$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = "C:\\"; Context = "ClientAccessible" }',
-        '$sh = Get-CimInstance Win32_ShadowCopy -Filter ("ID=" + $r.ShadowID)',
+        '$sh = Get-CimInstance Win32_ShadowCopy | Where-Object { $_.ID -eq $r.ShadowID }',
         '$dev = $sh.DeviceObject + "\\"',
         '$link = "C:\\SillyTavern\\data\\vss_snap"',
         'if (Test-Path $link) { cmd /c rmdir $link }',
