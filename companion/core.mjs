@@ -82,7 +82,7 @@ export async function createCompanionCore({ pluginRoot, dataDir, reloadCore, rel
     }
   }
 
-  // Optional hot-pluggable xhs-comments test module (isolated failure domain)
+  // Optional xhs clothing store module (isolated failure domain so it never breaks core modules)
   try {
     const xhsExtra = await importFresh('modules/xhs-comments/index.mjs');
     if (typeof xhsExtra?.registerXhsCommentsModule === 'function') {
