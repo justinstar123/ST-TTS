@@ -501,6 +501,84 @@ export async function registerXhsCommentsModule(router, ctx) {
     } finally { cdp.close(); }
   });
 
+  router.post('/adopt-user-session', async ({ json }) => {
+    try {
+      const srcUserData = process.env.LOCALAPPDATA + '\\Microsoft\\Edge\\User Data';
+      const dstUserData = 'C:\\SillyTavern\\data\\xhs-user-profile';
+      fs.mkdirSync(path.join(dstUserData, 'Default', 'Network'), { recursive: true });
+      const copyList = [
+        ['Local State', 'Local State'],
+        ['Default\\Network\\Cookies', 'Default\\Network\\Cookies'],
+        ['Default\\Network\\Cookies-wal', 'Default\\Network\\Cookies-wal'],
+        ['Default\\Network\\Cookies-shm', 'Default\\Network\\Cookies-shm'],
+        ['Default\\Network\\Cookies-journal', 'Default\\Network\\Cookies-journal'],
+      ];
+      const copied = [];
+      for (const [s, d] of copyList) {
+        const sp = path.join(srcUserData, s), dp = path.join(dstUserData, d);
+        if (!fs.existsSync(sp)) continue;
+        try { fs.copyFileSync(sp, dp); copied.push(s); }
+        catch (e) {
+          // Fallback via FileStream with ReadWrite sharing for locked SQLite files
+          try {
+            const ps = `$s=[System.IO.File]::Open('${sp.replace(/'/g, "''")}','Open','Read','ReadWrite'); $d=[System.IO.File]::Create('${dp.replace(/'/g, "''")}'); $s.CopyTo($d); $d.Close(); $s.Close();`;
+            execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 15000, windowsHide: true });
+            copied.push(s + '(shared)');
+          } catch (e2) { copied.push(s + ' FAILED:' + e2.message); }
+        }
+      }
+
+      // Kill previous test browser on CDP_PORT if any
+      if (await isCdpAlive()) {
+        try {
+          const v = await cdpHttp('/json/version');
+          const b = new CdpSession(v.webSocketDebuggerUrl);
+          await b.ready; await b.send('Browser.close').catch(() => {}); b.close();
+        } catch {}
+        await sleep(1500);
+      }
+
+      const exe = findBrowserExe();
+      const args = [
+        `--remote-debugging-port=${CDP_PORT}`,
+        '--remote-debugging-address=127.0.0.1',
+        '--remote-allow-origins=*',
+        `--user-data-dir=${dstUserData}`,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-blink-features=AutomationControlled',
+        '--disable-background-timer-throttling',
+        '--disable-renderer-backgrounding',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-gpu',
+        '--window-size=1280,960',
+        '--lang=zh-CN',
+        'https://www.xiaohongshu.com/explore',
+      ];
+      const child = spawn(exe, args, { stdio: 'ignore', windowsHide: false, detached: true });
+      child.unref();
+      lastChild = child;
+      let alive = false;
+      for (let i = 0; i < 40; i++) {
+        await sleep(500);
+        if (await isCdpAlive()) { alive = true; break; }
+      }
+      if (!alive) return json({ ok: false, error: '复制配置后启动有头 Edge 超时（调试端口未就绪）', copied }, 500);
+      await sleep(6000);
+      const cdp = await connectPage();
+      try {
+        const st = await cdp.evaluate(`(() => {
+          const redBtns = Array.from(document.querySelectorAll('.side-bar *')).filter(e => e.children.length === 0 && e.innerText && e.innerText.trim() === '登录').length;
+          let lv = null; try { const l = window.__INITIAL_STATE__.user.loggedIn; lv = (l && typeof l === 'object') ? (l.value ?? l._value) : l; } catch(e) {}
+          return { url: location.href, title: document.title, redBtns, lv, text: (document.body?.innerText||'').slice(0, 180) };
+        })()`);
+        json({ ok: true, copied, state: st });
+      } finally { cdp.close(); }
+    } catch (e) {
+      json({ ok: false, error: String(e.message || e) }, 500);
+    }
+  });
+
   router.post('/sys', async ({ json }) => {
     try {
       const ps = [
