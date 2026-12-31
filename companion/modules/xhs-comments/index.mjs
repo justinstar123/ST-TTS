@@ -1,3 +1,4 @@
+// 小红书服装店图库模块：服务器真实 Edge 浏览器抓小红书衣服封面与原图，落盘缓存到伴侣 data 目录。
 // Optional test module: run a real Chrome/Edge on the server to fetch Xiaohongshu note detail + comments.
 // Zero third-party deps (uses Node 22 global WebSocket + fetch). CDP bound to 127.0.0.1 only.
 // Routes are mounted by SillyTavern under /api/plugins/st-iphonie-companion/xhs-comments and protected by ST Basic Auth.
@@ -1271,23 +1272,29 @@ export async function registerXhsCommentsModule(router, ctx) {
           } else {
             await sleep(800);
           }
-          let lastHarvest = { items: [] };
+          const harvestMap = new Map();
+          let lastFlags = { captcha: false };
           const collect = async () => {
-            const raw = await cdp.evaluate(STORE_HARVEST_JS).catch(() => '');
-            const parsed = typeof raw === 'string' ? JSON.parse(raw) : (raw || { items: [] }); const obj = typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
-            if (obj && Array.isArray(obj.items)) lastHarvest = obj;
-            return parsed;
+            const raw = await cdp.evaluate(STORE_HARVEST_JS).catch(() => null);
+            const obj = typeof raw === 'string' ? JSON.parse(raw) : (raw || null);
+            if (obj && Array.isArray(obj.items)) {
+              for (const it of obj.items) if (it && it.id) harvestMap.set(it.id, it);
+              if (obj.captcha) lastFlags.captcha = true;
+            }
           };
           await collect();
           for (let r = 0; r < scrolls; r++) {
             await cdp.evaluate(STORE_SCROLL_JS).catch(() => '');
-            await sleep(2500);
+            await sleep(2600);
             await collect();
           }
-          const merged = mergeStoreItems(lastHarvest.items || [], cat);
+          const harvested = [...harvestMap.values()];
+          const merged = mergeStoreItems(harvested, cat);
           scheduleSavePool();
+          const byId = new Map(poolCache.items.map(x => [x.id, x]));
+          const matched = harvested.map(h => byId.get(h.id)).filter(Boolean);
           const state = await cdp.evaluate('({url: location.href, hasCaptcha: !!document.querySelector("#captcha")})').catch(() => ({}));
-          return { ok: true, keyword, found: (lastHarvest.items || []).length, added: merged.added, total: poolCache.items.length, touched: merged.touched, captcha: Boolean(lastHarvest.captcha || state?.hasCaptcha) };
+          return { ok: true, keyword, found: harvested.length, added: merged.added, total: poolCache.items.length, matched, touched: merged.touched, captcha: Boolean(lastFlags.captcha || state?.hasCaptcha) };
         } finally { cdp.close(); }
       });
       json(result);
@@ -1368,9 +1375,9 @@ export async function registerXhsCommentsModule(router, ctx) {
 
   return {
     id: 'xhs-comments',
-    name: '小红书真浏览器评论测试',
+    name: '小红书服装店图库',
     version: '0.1.0',
-    capabilities: ['xhs-comments'],
+    capabilities: ['xhs-comments', 'xhs-store'],
     dispose() { /* keep browser alive across module hot-reloads */ },
   };
 }
