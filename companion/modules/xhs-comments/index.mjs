@@ -581,6 +581,31 @@ export async function registerXhsCommentsModule(router, ctx) {
     }
   });
 
+  router.post('/dbcheck', async ({ json }) => {
+    try {
+      const psLines = [
+        '$dst = "' + path.join('C:\\SillyTavern\\data', '') + '"',
+        '$dirs = Get-ChildItem "C:\\SillyTavern\\data" -Directory -Filter "xhs-user-profile-*" | Sort-Object LastWriteTime -Descending | Select-Object -First 3',
+        'foreach ($d in $dirs) {',
+        '  $ck = Join-Path $d.FullName "Default\\Network\\Cookies"',
+        '  if (Test-Path $ck) {',
+        '    $bytes = [System.IO.File]::ReadAllBytes($ck)',
+        '    $txt = [System.Text.Encoding]::ASCII.GetString($bytes)',
+        '    $xhsCount = ([regex]::Matches($txt, "xiaohongshu")).Count',
+        '    $wsCount = ([regex]::Matches($txt, "web_session")).Count',
+        '    Write-Output ($d.Name + " size=" + $bytes.Length + " xhs=" + $xhsCount + " web_session=" + $wsCount)',
+        '  } else { Write-Output ($d.Name + " NO_COOKIES_FILE") }',
+        '}',
+        '$ls = Get-ChildItem "C:\\SillyTavern\\data" -Directory -Filter "xhs-user-profile-*" | Sort-Object LastWriteTime -Descending | Select-Object -First 1',
+        'if ($ls) { $lj = Get-Content (Join-Path $ls.FullName "Local State") -Raw | ConvertFrom-Json; Write-Output ("encrypted_key prefix=" + $lj.os_crypt.encrypted_key.Substring(0,30)) }',
+      ];
+      const f = path.join(workDir, 'dbcheck.ps1');
+      fs.writeFileSync(f, psLines.join('\r\n'), 'utf8');
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', f], { timeout: 15000, windowsHide: true }).toString();
+      json({ ok: true, out });
+    } catch (e) { json({ ok: false, error: String(e.message || e) }, 500); }
+  });
+
   router.post('/sys', async ({ json }) => {
     try {
       const ps = [
