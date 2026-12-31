@@ -635,18 +635,30 @@ export async function registerXhsCommentsModule(router, ctx) {
 
       // 2) DPAPI unprotect os_crypt.encrypted_key using CurrentUser (administrator)
       const dpLines = [
-        'Add-Type -AssemblyName System.Security',
-        '$ls = Get-Content "' + path.join(tmpDir, 'Local State').replace(/\\/g, '\\\\') + '" -Raw | ConvertFrom-Json',
-        '$enc = [Convert]::FromBase64String($ls.os_crypt.encrypted_key)',
-        '$key = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
-        '$ascii = [System.Text.Encoding]::ASCII.GetString($key[0..4])',
-        'if ($ascii -eq "DPAPI") { $key = $key[5..($key.Length - 1)] }',
-        'Set-Content -Path "' + path.join(tmpDir, 'aes.hex').replace(/\\/g, '\\\\') + '" -Value ([BitConverter]::ToString($key) -replace "-","") -NoNewline',
-        'Write-Output "KEY_OK len=" $key.Length',
+        '$ErrorActionPreference = "Stop"',
+        'try {',
+        '  Add-Type -AssemblyName System.Security',
+        '  $lsPath = "' + path.join(tmpDir, 'Local State').replace(/\\/g, '\\\\') + '"',
+        '  $ls = Get-Content $lsPath -Raw | ConvertFrom-Json',
+        '  $enc = [Convert]::FromBase64String($ls.os_crypt.encrypted_key)',
+        '  $key = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+        '  if ($key.Length -gt 5) { $ascii = [System.Text.Encoding]::ASCII.GetString($key, 0, 5); if ($ascii -eq "DPAPI") { $key = $key[5..($key.Length - 1)] } }',
+        '  $hex = ([BitConverter]::ToString($key) -replace "-","")',
+        '  [System.IO.File]::WriteAllText("' + path.join(tmpDir, 'aes.hex').replace(/\\/g, '\\\\') + '", $hex)',
+        '  Write-Output ("KEY_OK len=" + $key.Length)',
+        '} catch { Write-Output ("DP_ERR: " + $_.Exception.ToString()); exit 3 }',
       ];
       const dpFile = path.join(tmpDir, 'dp.ps1');
       fs.writeFileSync(dpFile, dpLines.join('\r\n'), 'utf8');
-      const keyOut = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', dpFile], { timeout: 15000, windowsHide: true }).toString().trim();
+      let keyOut = '';
+      try {
+        keyOut = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', dpFile], { timeout: 15000, windowsHide: true }).toString().trim();
+      } catch (de) {
+        return json({ ok: false, stage: 'dpapi', error: String(de.message || de), stdout: String(de.stdout || ''), stderr: String(de.stderr || '') }, 500);
+      }
+      if (!fs.existsSync(path.join(tmpDir, 'aes.hex'))) {
+        return json({ ok: false, stage: 'no-aes-file', keyOut, files: fs.readdirSync(tmpDir) }, 500);
+      }
 
       // 3) Node script to read SQLite rows & AES-GCM decrypt cookie values
       const jsLines = [
