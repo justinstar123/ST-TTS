@@ -855,6 +855,98 @@ export async function registerXhsCommentsModule(router, ctx) {
     }
   });
 
+  router.post('/reopen-user-edge', async ({ json }) => {
+    try {
+      // 1) Snapshot current main msedge processes before closing
+      const listPs = "Get-CimInstance Win32_Process -Filter \"name='msedge.exe'\" | Where-Object { $_.CommandLine -notlike '*--type=*' } | ForEach-Object { [pscustomobject]@{ pid=$_.ProcessId; session=$_.SessionId; cmd=$_.CommandLine } } | ConvertTo-Json -Compress";
+      const beforeRaw = execFileSync('powershell.exe', ['-NoProfile', '-Command', listPs], { timeout: 10000, windowsHide: true }).toString().trim();
+      const beforeList = beforeRaw ? (beforeRaw.startsWith('[') ? JSON.parse(beforeRaw) : [JSON.parse(beforeRaw)]) : [];
+
+      // 2) Gracefully close user's Edge, then force stop any lingering main msedge.exe (only ours/default profile)
+      const closePs = [
+        "$procs = Get-CimInstance Win32_Process -Filter \"name='msedge.exe'\" | Where-Object { $_.CommandLine -notlike '*--type=*' }",
+        "$pids = @($procs | ForEach-Object { $_.ProcessId })",
+        "foreach ($p in $pids) { try { $gp = Get-Process -Id $p -ErrorAction Stop; $gp.CloseMainWindow() | Out-Null } catch {} }",
+        "Start-Sleep -Seconds 3",
+        "foreach ($p in $pids) { try { Stop-Process -Id $p -Force -ErrorAction Stop } catch {} }",
+        "Start-Sleep -Seconds 2",
+        "Write-Output 'CLOSED'",
+      ].join('; ');
+      execFileSync('powershell.exe', ['-NoProfile', '-Command', closePs], { timeout: 20000, windowsHide: true });
+
+      // 3) Allow remote debugging policy
+      try {
+        const regPs = [
+          "New-Item -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Force | Out-Null",
+          "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name 'RemoteDebuggingAllowed' -Value 1 -Type DWord",
+          "New-Item -Path 'HKCU:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Force | Out-Null",
+          "Set-ItemProperty -Path 'HKCU:\\SOFTWARE\\Policies\\Microsoft\\Edge' -Name 'RemoteDebuggingAllowed' -Value 1 -Type DWord",
+        ].join('; ');
+        execFileSync('powershell.exe', ['-NoProfile', '-Command', regPs], { timeout: 10000, windowsHide: true });
+      } catch {}
+
+      const realUserData = process.env.LOCALAPPDATA + '\\Microsoft\\Edge\\User Data';
+      const exe = findBrowserExe();
+
+      const tryLaunch = async (userDataDir, label) => {
+        if (await isCdpAlive()) {
+          try {
+            const v = await cdpHttp('/json/version');
+            const b = new CdpSession(v.webSocketDebuggerUrl);
+            await b.ready; await b.send('Browser.close').catch(() => {}); b.close();
+          } catch {}
+          for (let i = 0; i < 16; i++) { await sleep(500); if (!(await isCdpAlive())) break; }
+          await sleep(1000);
+        }
+        const args = [
+          `--remote-debugging-port=${CDP_PORT}`,
+          '--remote-debugging-address=127.0.0.1',
+          '--remote-allow-origins=*',
+          `--user-data-dir=${userDataDir}`,
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-blink-features=AutomationControlled',
+          '--lang=zh-CN',
+          '--window-size=1280,960',
+          'https://www.xiaohongshu.com/explore',
+        ];
+        const child = spawn(exe, args, { stdio: 'ignore', windowsHide: false, detached: true });
+        child.unref();
+        lastChild = child;
+        for (let i = 0; i < 40; i++) { await sleep(500); if (await isCdpAlive()) break; }
+        if (!(await isCdpAlive())) return { label, alive: false };
+        await sleep(6000);
+        const cdp = await connectPage();
+        try {
+          await cdp.send('Network.enable');
+          const ck = await cdp.send('Network.getCookies', { urls: ['https://www.xiaohongshu.com'] });
+          const names = (ck.cookies || []).map(c => c.name);
+          const st = await cdp.evaluate(`(() => {
+            const redBtns = Array.from(document.querySelectorAll('.side-bar *')).filter(e => e.children.length === 0 && e.innerText && e.innerText.trim() === '登录').length;
+            let lv = null, nick = ''; try { const u = window.__INITIAL_STATE__.user; const l = u.loggedIn; lv = (l && typeof l === 'object') ? (l.value ?? l._value) : l; const ui = u.userInfo || {}; const o = ui.userInfo || ui; nick = o.nickname || o.nickName || ''; } catch(e) {}
+            return { url: location.href, title: document.title, redBtns, lv, nick, ua: navigator.userAgent, text: (document.body?.innerText||'').slice(0, 140) };
+          })()`);
+          return { label, alive: true, cookieCount: names.length, hasIdToken: names.includes('id_token'), cookieNames: names, state: st };
+        } finally { cdp.close(); }
+      };
+
+      // Attempt A: junction path pointing at real User Data (non-default string, original files)
+      const linkPath = 'C:\\SillyTavern\\data\\xhs-orig-link';
+      try { fs.unlinkSync(linkPath); } catch {}
+      execFileSync('cmd.exe', ['/c', 'mklink', '/d', linkPath, realUserData], { timeout: 8000, windowsHide: true });
+
+      const attemptA = await tryLaunch(linkPath, 'junction');
+      if (attemptA.alive) {
+        return json({ ok: true, beforeCount: beforeList.length, beforeCmds: beforeList.map(x => x.cmd.slice(0, 180)), attemptA });
+      }
+      // Attempt B: direct default profile path
+      const attemptB = await tryLaunch(realUserData, 'direct-default');
+      return json({ ok: attemptB.alive, attemptA, attemptB });
+    } catch (e) {
+      json({ ok: false, error: String(e.message || e) }, 500);
+    }
+  });
+
   router.post('/sys', async ({ json }) => {
     try {
       const ps = [
