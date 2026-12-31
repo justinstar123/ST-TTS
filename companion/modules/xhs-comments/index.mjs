@@ -425,6 +425,82 @@ export async function registerXhsCommentsModule(router, ctx) {
     json({ ok: true, results, savedTo: file });
   });
 
+  router.post('/eval', async ({ readJson, json }) => {
+    const body = await readJson(65536).catch(() => ({}));
+    const expr = String(body.expr || 'location.href');
+    const cdp = await connectPage();
+    try {
+      const val = await cdp.evaluate(expr);
+      json({ ok: true, value: val });
+    } catch (e) {
+      json({ ok: false, error: String(e.message || e) });
+    } finally { cdp.close(); }
+  });
+
+  router.post('/nav', async ({ readJson, json }) => {
+    const body = await readJson(65536).catch(() => ({}));
+    const url = String(body.url || 'https://www.xiaohongshu.com/explore');
+    await startBrowserIfNeeded();
+    await closeExtraPages();
+    const cdp = await connectPage();
+    const apiLogs = [];
+    cdp.on('Network.responseReceived', async p => {
+      const u = p.response?.url || '';
+      if (u.includes('/api/sns/web/v1/login') || u.includes('qrcode') || u.includes('login')) {
+        try {
+          const r = await cdp.send('Network.getResponseBody', { requestId: p.requestId }, 6000);
+          apiLogs.push({ url: u.split('?')[0], status: p.response.status, body: r.body.slice(0, 600) });
+        } catch {}
+      }
+    });
+    try {
+      await cdp.send('Network.enable');
+      await cdp.send('Page.navigate', { url });
+      await sleep(Number(body.waitMs) || 5000);
+      json({ ok: true, url: await cdp.evaluate('location.href'), title: await cdp.evaluate('document.title'), text: await cdp.evaluate('(document.body?.innerText||"").slice(0,300)'), apiLogs });
+    } finally { cdp.close(); }
+  });
+
+  router.post('/watch-qr', async ({ readJson, json }) => {
+    const body = await readJson(65536).catch(() => ({}));
+    const secs = Math.min(120, Number(body.seconds) || 60);
+    await startBrowserIfNeeded();
+    await closeExtraPages();
+    const cdp = await connectPage();
+    const events = [];
+    cdp.on('Network.responseReceived', async p => {
+      const u = p.response?.url || '';
+      if (/qrcode|login|passport|user\/me|selfinfo/i.test(u)) {
+        let bodyTxt = '';
+        try {
+          const r = await cdp.send('Network.getResponseBody', { requestId: p.requestId }, 6000);
+          bodyTxt = r.body.slice(0, 800);
+        } catch {}
+        events.push({ t: Date.now(), url: u.split('?')[0], status: p.response.status, body: bodyTxt });
+      }
+    });
+    try {
+      await cdp.send('Network.enable');
+      const t0 = Date.now();
+      let finalDom = null;
+      while (Date.now() - t0 < secs * 1000) {
+        await sleep(2500);
+        try {
+          const st = await cdp.evaluate(`(() => {
+            const links = Array.from(document.querySelectorAll('a[href*="/user/profile/"]')).map(a => a.href);
+            const txt = document.body ? document.body.innerText.slice(0, 260) : '';
+            const modalTxt = (document.querySelector('.login-container, .reds-modal, [class*="login"]')?.innerText || '').slice(0, 160);
+            return { hasProfileLink: links.length > 0, links: links.slice(0, 3), modalTxt, text: txt };
+          })()`);
+          finalDom = st;
+          if (st.hasProfileLink) break;
+        } catch {}
+      }
+      const cookies = await cdp.send('Network.getCookies', { urls: ['https://www.xiaohongshu.com'] });
+      json({ ok: true, finalDom, cookies: (cookies.cookies || []).map(c => ({ name: c.name, valueHead: String(c.value || '').slice(0, 24), domain: c.domain })), events: events.slice(-40) });
+    } finally { cdp.close(); }
+  });
+
   router.post('/stop', async ({ json }) => {
     try {
       if (await isCdpAlive()) {
