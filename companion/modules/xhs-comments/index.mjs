@@ -606,6 +606,130 @@ export async function registerXhsCommentsModule(router, ctx) {
     } catch (e) { json({ ok: false, error: String(e.message || e) }, 500); }
   });
 
+  router.post('/import-user-cookies', async ({ json }) => {
+    const tag = String(Date.now());
+    const tmpDir = path.join(workDir, 'ck-' + tag);
+    fs.mkdirSync(tmpDir, { recursive: true });
+    try {
+      // 1) VSS snapshot to read locked Cookies DB safely (without closing user's Edge)
+      const linkPath = 'C:\\SillyTavern\\data\\vss_ck_' + tag;
+      const vssLines = [
+        '$ErrorActionPreference = "Stop"',
+        '$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = "C:\\"; Context = "ClientAccessible" }',
+        '$sh = Get-CimInstance Win32_ShadowCopy | Where-Object { $_.ID -eq $r.ShadowID }',
+        '$dev = $sh.DeviceObject + "\\"',
+        '$link = "' + linkPath.replace(/\\/g, '\\\\') + '"',
+        'cmd /c mklink /d $link "$dev" | Out-Null',
+        '$srcBase = Join-Path $link "Users\\Administrator\\AppData\\Local\\Microsoft\\Edge\\User Data"',
+        '$dst = "' + tmpDir.replace(/\\/g, '\\\\') + '"',
+        'Copy-Item (Join-Path $srcBase "Local State") (Join-Path $dst "Local State") -Force',
+        'Copy-Item (Join-Path $srcBase "Default\\Network\\Cookies") (Join-Path $dst "Cookies") -Force',
+        'foreach ($extra in @("Cookies-wal","Cookies-shm","Cookies-journal")) { $p = Join-Path $srcBase ("Default\\Network\\" + $extra); if (Test-Path $p) { Copy-Item $p (Join-Path $dst $extra) -Force } }',
+        'cmd /c rmdir $link',
+        '$sh | Remove-CimInstance',
+        'Write-Output "COPY_OK"',
+      ];
+      const vssFile = path.join(tmpDir, 'vss.ps1');
+      fs.writeFileSync(vssFile, vssLines.join('\r\n'), 'utf8');
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', vssFile], { timeout: 45000, windowsHide: true });
+
+      // 2) DPAPI unprotect os_crypt.encrypted_key using CurrentUser (administrator)
+      const dpLines = [
+        'Add-Type -AssemblyName System.Security',
+        '$ls = Get-Content "' + path.join(tmpDir, 'Local State').replace(/\\/g, '\\\\') + '" -Raw | ConvertFrom-Json',
+        '$enc = [Convert]::FromBase64String($ls.os_crypt.encrypted_key)',
+        '$key = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+        '$ascii = [System.Text.Encoding]::ASCII.GetString($key[0..4])',
+        'if ($ascii -eq "DPAPI") { $key = $key[5..($key.Length - 1)] }',
+        'Set-Content -Path "' + path.join(tmpDir, 'aes.hex').replace(/\\/g, '\\\\') + '" -Value ([BitConverter]::ToString($key) -replace "-","") -NoNewline',
+        'Write-Output "KEY_OK len=" $key.Length',
+      ];
+      const dpFile = path.join(tmpDir, 'dp.ps1');
+      fs.writeFileSync(dpFile, dpLines.join('\r\n'), 'utf8');
+      const keyOut = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', dpFile], { timeout: 15000, windowsHide: true }).toString().trim();
+
+      // 3) Node script to read SQLite rows & AES-GCM decrypt cookie values
+      const jsLines = [
+        "import fs from 'node:fs';",
+        "import path from 'node:path';",
+        "import crypto from 'node:crypto';",
+        "import { createRequire } from 'node:module';",
+        'const dir = process.argv[2];',
+        'const keyHex = fs.readFileSync(path.join(dir, "aes.hex"), "utf8").trim();',
+        'const key = Buffer.from(keyHex, "hex");',
+        'let rows = [];',
+        'try {',
+        '  const m = await import("node:sqlite");',
+        '  const db = new m.DatabaseSync(path.join(dir, "Cookies"), { readOnly: true });',
+        '  rows = db.prepare("SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly FROM cookies WHERE host_key LIKE ?").all("%xiaohongshu%");',
+        '  db.close();',
+        '} catch (e1) {',
+        '  const req = createRequire("file:///C:/SillyTavern/server.js");',
+        '  const Database = req("better-sqlite3");',
+        '  const db = new Database(path.join(dir, "Cookies"), { readonly: true });',
+        '  rows = db.prepare("SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly FROM cookies WHERE host_key LIKE ?").all("%xiaohongshu%");',
+        '  db.close();',
+        '}',
+        'const out = [];',
+        'let fail = 0;',
+        'for (const r of rows) {',
+        '  try {',
+        '    let val = r.value || "";',
+        '    const ev = r.encrypted_value;',
+        '    if (ev && ev.length > 0) {',
+        '      const b = Buffer.isBuffer(ev) ? ev : Buffer.from(ev);',
+        '      const prefix = b.subarray(0, 3).toString("utf8");',
+        '      if (prefix === "v10" || prefix === "v11") {',
+        '        const nonce = b.subarray(3, 15);',
+        '        const tag = b.subarray(b.length - 16);',
+        '        const data = b.subarray(15, b.length - 16);',
+        '        const dec = crypto.createDecipheriv("aes-256-gcm", key, nonce);',
+        '        dec.setAuthTag(tag);',
+        '        const plain = Buffer.concat([dec.update(data), dec.final()]);',
+        '        let s = plain.toString("utf8");',
+        '        if (s.includes("\\uFFFD")) s = plain.subarray(32).toString("utf8");',
+        '        val = s;',
+        '      }',
+        '    }',
+        '    if (val) out.push({ name: r.name, value: val, domain: r.host_key, path: r.path || "/", secure: !!r.is_secure, httpOnly: !!r.is_httponly, ...(r.expires_utc ? { expires: Math.floor(Number(r.expires_utc) / 1e6 - 11644473600) } : {}) });',
+        '  } catch (e) { fail++; }',
+        '}',
+        'fs.writeFileSync(path.join(dir, "out.json"), JSON.stringify(out));',
+        'console.log(JSON.stringify({ rows: rows.length, decrypted: out.length, fail, names: out.map(c => c.name) }));',
+      ];
+      const jsFile = path.join(tmpDir, 'dec.mjs');
+      fs.writeFileSync(jsFile, jsLines.join('\n'), 'utf8');
+      const nodeOut = execFileSync(process.execPath, [jsFile, tmpDir], { timeout: 20000, windowsHide: true }).toString().trim();
+      const summary = JSON.parse(nodeOut.split(/\r?\n/).pop());
+      const allCookies = JSON.parse(fs.readFileSync(path.join(tmpDir, 'out.json'), 'utf8'));
+
+      // 4) Inject into our controllable CDP browser (without touching user's own Edge)
+      if (!(await isCdpAlive())) return json({ ok: false, summary, keyOut, error: '测试浏览器没在运行（CDP 9333 不在线）' }, 400);
+      const cdp = await connectPage();
+      try {
+        await cdp.send('Network.enable');
+        for (const c of allCookies) {
+          const params = { name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, httpOnly: c.httpOnly };
+          if (c.expires && c.expires > Date.now() / 1000) params.expires = c.expires;
+          await cdp.send('Network.setCookie', params).catch(() => {});
+        }
+        await cdp.send('Page.navigate', { url: 'https://www.xiaohongshu.com/explore' });
+        await sleep(6500);
+        const st = await cdp.evaluate(`(() => {
+          const redBtns = Array.from(document.querySelectorAll('.side-bar *')).filter(e => e.children.length === 0 && e.innerText && e.innerText.trim() === '登录').length;
+          let lv = null, nick = ''; try { const u = window.__INITIAL_STATE__.user; const l = u.loggedIn; lv = (l && typeof l === 'object') ? (l.value ?? l._value) : l; const ui = u.userInfo || {}; const o = ui.userInfo || ui; nick = o.nickname || o.nickName || ''; } catch(e) {}
+          return { url: location.href, title: document.title, redBtns, lv, nick, text: (document.body?.innerText||'').slice(0, 180) };
+        })()`);
+        json({ ok: true, keyOut, summary: { rows: summary.rows, decrypted: summary.decrypted, fail: summary.fail, hasWebSession: summary.names.includes('web_session'), cookieNames: summary.names }, state: st });
+      } finally { cdp.close(); }
+    } catch (e) {
+      json({ ok: false, error: String(e.message || e) }, 500);
+    } finally {
+      // Wipe sensitive temporary files (plaintext cookies, decrypted key, sqlite copy)
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+
   router.post('/sys', async ({ json }) => {
     try {
       const ps = [
